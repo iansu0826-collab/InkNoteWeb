@@ -1,0 +1,481 @@
+/** 編輯畫面：工具列、選取的操作列、電路符號建議、頁面預覽、存檔狀態與匯出。內容與存檔都由 controller 負責。 */
+import { cssColor } from '../../core/pens.js'
+import { loadEngine } from '../../engine/ink.js'
+import { hideToast, openDialog, openMenu, toast } from '../dialog.js'
+import { h } from '../library/dom.js'
+import { hexOf } from './color.js'
+import { exportArchive, exportPdf } from './exporting.js'
+import { icon, linesThumbnail } from './icons.js'
+import {
+  degreesShown, PalmGuard, parseDegrees, SaveNotice, selectionBarPosition, selectionOverlay, shortcutOf,
+  SLOW_SAVE_MILLIS, inputReport, suggestionsSide,
+} from './logic.js'
+import { mountOverview, styleItems } from './PageOverview.js'
+import { eraserPanel, openPanel, penPanel, stylePanel } from './panels.js'
+import {
+  activePen, adjustPen, eraserTool, formatMm, isEraser, loadPrefs, pressResult, savePrefs,
+} from './prefs.js'
+
+const BAR_MARGIN = 16
+const HINT_MILLIS = 4000
+/** 停筆超過這個時間，之前的筆畫就不屬於同一個電路符號。 */
+const SYMBOL_PAUSE_MILLIS = 3000
+const storage = () => window.localStorage
+
+// 失敗時 controller 已經發出 failed。
+const quiet = (promise) => promise?.catch?.(() => {})
+
+/**
+ * @param {object} options
+ * @param options.controller 見 app/controller.js，已經打開。
+ * @param {() => Promise<void>|void} options.onBack 存好才會真的離開。
+ * @param [options.engine] 畫縮圖用，沒有時自己載入一份。
+ * @returns {{viewHost: HTMLElement, destroy: () => void}}
+ */
+export function mountEditor(host, { controller, onBack, engine }) {
+  let prefs = loadPrefs(storage)
+  let panel = null
+  let overview = null
+  let isLeaving = false
+  let hintPending = true
+  let enginePromise = engine ?? null
+  const saveNotice = new SaveNotice()
+  const timers = new Map()
+  const listeners = new AbortController()
+  const { signal } = listeners
+
+  /** 同一個名稱只有一個計時器。 */
+  function later(key, run, millis) {
+    if (timers.has(key)) return
+    timers.set(key, setTimeout(() => { timers.delete(key); run() }, millis))
+  }
+  const iconButton = (name, label, run) =>
+    h('button', { type: 'button', class: 'icon-button', 'aria-label': label, title: label, on: { click: run } }, icon(name))
+  const textButton = (label, run) => h('button', { type: 'button', class: 'button is-plain', text: label, on: { click: run } })
+  const separator = () => h('span', { class: 'editor-separator', 'aria-hidden': 'true' })
+
+  // ---- 工具列 ----
+
+  const back = iconButton('back', '回到筆記清單', leave)
+  const name = h('h1', { class: 'editor-name' })
+  const tools = {
+    pen: iconButton('pen', '筆', () => press('pen')),
+    eraser: iconButton('eraser', '橡皮擦', () => press('eraser')),
+    lasso: iconButton('lasso', '圈選', () => press('lasso')),
+  }
+  const pens = prefs.pens.map((_, index) => {
+    const dot = h('span', { class: 'pen-dot' })
+    const button = h('button', { type: 'button', class: 'icon-button pen-slot', on: { click: () => press(index) } }, dot)
+    return { button, dot }
+  })
+  const undo = iconButton('undo', '復原', () => quiet(controller.undo()))
+  const redo = iconButton('redo', '重做', () => quiet(controller.redo()))
+  const pagesButton = iconButton('pages', '頁面預覽', openOverview)
+  const styleButton = iconButton('style', '頁面底紋', chooseStyle)
+  const more = iconButton('more', '更多', openMore)
+  for (const button of [styleButton, more]) button.setAttribute('aria-haspopup', 'menu')
+  const bar = h('header', { class: 'editor-bar' },
+    h('div', { class: 'editor-title' }, back, name),
+    h('div', { class: 'editor-tools', role: 'toolbar', 'aria-label': '書寫工具' },
+      tools.pen, tools.eraser, tools.lasso, separator(), ...pens.map((pen) => pen.button), separator(), undo, redo),
+    h('div', { class: 'editor-actions' }, pagesButton, styleButton, more))
+
+  // ---- 畫布上面的東西 ----
+
+  const viewHost = h('div', { class: 'editor-view' })
+  // 寫字時手掌正好靠在這裡，所以不接收任何觸碰，筆可以直接寫在上面。
+  const watermark = h('div', { class: 'editor-watermark', 'aria-hidden': 'true' })
+  const readOnlyNotice = h('div', { class: 'editor-notice', role: 'note' })
+  const slowNotice = h('div', { class: 'editor-saving', role: 'status' })
+  const errorText = h('p')
+  const errorNotice = h('div', { class: 'editor-notice is-error', role: 'alert' }, errorText,
+    textButton('再試一次', () => quiet(controller.flush())))
+  const suggestionList = h('div', { class: 'floating-items' })
+  const suggestionBar = h('div', { class: 'floating-bar editor-suggestions', role: 'toolbar', 'aria-label': '換成電路符號' },
+    suggestionList, textButton('保持原樣', () => controller.dismissSuggestions()))
+  const pasteInBar = textButton('貼上', () => quiet(controller.paste()))
+  const styleOfSelection = textButton('樣式', openStylePanel)
+  const angleButton = textButton('', askAngle)
+  const selectionBar = h('div', { class: 'floating-bar editor-selection', role: 'toolbar', 'aria-label': '選取的筆跡' },
+    h('div', { class: 'floating-items' },
+      textButton('複製', () => quiet(controller.selectionCopy())),
+      textButton('剪下', () => quiet(controller.selectionCut())),
+      // 不能貼上時也保留位置，否則按下複製後按鈕會移動，連按兩下可能變成剪下。
+      pasteInBar,
+      textButton('刪除', () => quiet(controller.selectionDelete())),
+      styleOfSelection, angleButton),
+    textButton('取消', () => controller.clearSelection()))
+  const pasteButton = h('button', { type: 'button', class: 'button editor-paste', text: '貼上', on: { click: () => quiet(controller.paste()) } })
+  const hint = h('div', { class: 'editor-hint', role: 'status', text: '畫圈選取筆跡' })
+  const stage = h('div', { class: 'editor-stage' }, viewHost, watermark, slowNotice, selectionBar, suggestionBar, pasteButton, hint,
+    h('div', { class: 'editor-notices' }, readOnlyNotice, errorNotice))
+  const main = h('div', { class: 'editor-main' }, bar, stage)
+  const root = h('div', { class: 'editor' }, main)
+  for (const node of [slowNotice, errorNotice, readOnlyNotice, selectionBar, suggestionBar, pasteButton, hint]) node.hidden = true
+
+  // ---- 動作 ----
+
+  const closePanel = () => panel?.close()
+
+  /** 開著同一個按鈕的面板時，再按一次是關閉。 */
+  function togglePanel(anchor, label, makeContent) {
+    const isSame = panel?.anchor === anchor
+    closePanel()
+    if (!isSame) panel = openPanel(root, anchor, label, makeContent(), () => { panel = null })
+  }
+
+  function setPrefs(part) {
+    prefs = { ...prefs, ...part }
+    savePrefs(storage, prefs)
+  }
+
+  function press(button) {
+    if (pressResult(button, controller.state.tool, prefs.active) === 'adjust') {
+      if (button === 'eraser') return togglePanel(tools.eraser, '橡皮擦', () => eraserPanel(prefs, changeEraser))
+      const anchor = button === 'pen' ? tools.pen : pens[button].button
+      return togglePanel(anchor, `調整第 ${prefs.active + 1} 支筆`, () => penPanel(activePen(prefs), changePen))
+    }
+    closePanel()
+    if (typeof button === 'number') {
+      setPrefs({ active: button })
+      controller.setPenStyle(activePen(prefs))
+      controller.setTool('pen')
+    } else {
+      // 停頓後的選項與選取的按鈕在同一個位置。
+      if (button === 'lasso') controller.dismissSuggestions()
+      controller.setTool(button === 'eraser' ? eraserTool(prefs) : button)
+    }
+    return render()
+  }
+
+  function changePen(part) {
+    setPrefs(adjustPen(prefs, part))
+    controller.setPenStyle(activePen(prefs))
+    render()
+  }
+
+  function changeEraser(part) {
+    setPrefs(part)
+    controller.setEraserSize(prefs.eraserMm)
+    if (part.eraserMode) controller.setTool(eraserTool(prefs))
+  }
+
+  async function leave() {
+    if (isLeaving) return
+    closePanel()
+    isLeaving = back.disabled = true
+    try {
+      await onBack()
+    } finally {
+      isLeaving = back.disabled = false
+    }
+  }
+
+  async function chooseStyle() {
+    closePanel()
+    const { pages, currentPageId } = controller.state
+    const style = await openMenu(styleButton, styleItems(pages.find((page) => page.id === currentPageId)?.style ?? null))
+    if (style) quiet(controller.setPageStyle([currentPageId], style))
+  }
+
+  async function openMore() {
+    closePanel()
+    const { readOnly, zoom, currentPageId } = controller.state
+    const isActual = Math.abs(zoom - 1) < 0.005
+    // 縮放由畫布負責，controller 有提供時才列出。
+    const zoomItems = controller.setActualSize && controller.fitWidth
+      ? [{ label: isActual ? '符合頁寬' : '縮放到 100%', value: () => (isActual ? controller.fitWidth() : controller.setActualSize()) }]
+      : []
+    const run = await openMenu(more, [
+      { label: '在後面新增一頁', disabled: readOnly, value: () => quiet(controller.addPage(currentPageId)) },
+      ...zoomItems,
+      null,
+      { label: `${prefs.shapes ? '關閉' : '開啟'}停頓變圖形`, disabled: readOnly, value: () => changeRecognition({ shapes: !prefs.shapes }) },
+      { label: `${prefs.circuits ? '關閉' : '開啟'}電路符號建議`, disabled: readOnly, value: () => changeRecognition({ circuits: !prefs.circuits }) },
+      null,
+      { label: '匯出 PDF', value: () => exportPdf(controller) },
+      { label: '匯出筆記檔（.inknote）', value: () => exportArchive(controller) },
+      null,
+      { label: '書寫診斷', value: showInputReport },
+    ])
+    run?.()
+  }
+
+  async function showInputReport() {
+    const report = inputReport(controller.inputStats(), `${navigator.userAgent}　${screen.width}×${screen.height}　${devicePixelRatio}x`)
+    const answer = await openDialog({
+      title: '書寫診斷',
+      body: h('div', {},
+        h('p', { text: '最近幾筆的輸入情況，只有數字，不含筆記內容。' }),
+        h('pre', { class: 'input-report', tabindex: 0, text: report })),
+      actions: [{ label: '關閉' }, { label: '複製', kind: 'primary', value: 'copy' }],
+    })
+    if (answer !== 'copy') return
+    await navigator.clipboard.writeText(report).then(() => toast('已複製'), () => toast('無法複製，請改用螢幕截圖'))
+  }
+
+  function changeRecognition(part) {
+    setPrefs(part)
+    controller.setRecognition(part)
+  }
+
+  function openStylePanel() {
+    const { selection } = controller.state
+    if (!selection) return
+    togglePanel(styleOfSelection, '選取的筆跡的樣式', () =>
+      stylePanel(selection.style, prefs.pens.map((pen) => pen.color), (part) => quiet(controller.selectionRestyle(part))))
+  }
+
+  async function askAngle() {
+    const { selection } = controller.state
+    if (!selection) return
+    closePanel()
+    const input = h('input', {
+      type: 'text', inputmode: 'numeric', maxlength: 5, autocomplete: 'off', autofocus: true, value: degreesShown(selection.angle),
+    })
+    input.addEventListener('input', () => input.setCustomValidity(parseDegrees(input.value) === null ? '請輸入整數' : ''))
+    const answer = openDialog({
+      title: '旋轉角度',
+      body: h('label', { class: 'field' }, h('span', { text: '度。水平是 0 度，順時針增加。' }), input),
+      actions: [{ label: '取消' }, { label: '完成', kind: 'primary', value: true }],
+    })
+    // 先全部選取，直接打字就能取代。
+    input.select()
+    if (await answer) quiet(controller.selectionRotateTo((parseDegrees(input.value) * Math.PI) / 180))
+  }
+
+  // ---- 頁面預覽 ----
+
+  function openOverview() {
+    if (overview) return
+    closePanel()
+    controller.dismissSuggestions()
+    controller.clearSelection()
+    enginePromise ??= loadEngine()
+    // 預覽蓋在上面時，螢幕閱讀器與鍵盤不可碰到下面的按鈕。
+    main.inert = true
+    overview = mountOverview(root, {
+      controller,
+      engine: enginePromise,
+      onClose(pageId) {
+        overview.destroy()
+        overview = null
+        main.inert = false
+        if (pageId !== null) controller.goToPage(pageId)
+        pagesButton.focus({ preventScroll: true })
+        render()
+      },
+    })
+  }
+
+  // ---- 更新畫面 ----
+
+  const setText = (node, text) => { if (node.textContent !== text) node.textContent = text }
+  const setPressed = (node, isPressed) => node.setAttribute('aria-pressed', String(isPressed))
+  let shownSuggestions = null
+  let strokeTop = null // 最近連續寫的幾筆離畫布上緣多遠
+  let lastPenAt = -Infinity
+
+  function render() {
+    const { state } = controller
+    const { notebook, pages, currentPageId, zoom, tool, canUndo, canRedo, readOnly } = state
+    setText(name, notebook?.name ?? '')
+    setPressed(tools.pen, tool === 'pen')
+    setPressed(tools.eraser, isEraser(tool))
+    setPressed(tools.lasso, tool === 'lasso')
+    pens.forEach(({ button, dot }, index) => {
+      const pen = prefs.pens[index]
+      const mm = pen.widthMicrometers / 1000
+      setPressed(button, tool === 'pen' && index === prefs.active)
+      button.setAttribute('aria-label', `第 ${index + 1} 支筆，${hexOf(pen.color)}，${formatMm(mm)} 毫米`)
+      dot.style.background = cssColor(pen.color)
+      // 粗細放大顯示，同色時才分得出來。
+      dot.style.width = dot.style.height = `${Math.round(10 + Math.min(mm, 3) * 6)}px`
+    })
+    for (const button of [...Object.values(tools), ...pens.map((pen) => pen.button), styleButton]) button.disabled = readOnly
+    undo.disabled = readOnly || !canUndo
+    redo.disabled = readOnly || !canRedo
+    const page = pages.findIndex((candidate) => candidate.id === currentPageId) + 1
+    setText(watermark, pages.length > 0 ? `${Math.round(zoom * 100)}%　${page} / ${pages.length}` : '')
+    readOnlyNotice.hidden = !readOnly
+    setText(readOnlyNotice, notebook?.readOnly
+      ? '只能查看：這本筆記有網頁版無法顯示的內容（PDF、圖片或文字框）。要修改請在平板上打開。'
+      : '目前只能查看，不能修改。')
+    renderSave(state)
+    renderSuggestions(state)
+    renderSelection(state)
+    overview?.update()
+  }
+
+  function renderSave({ saveState, saveError }) {
+    const kind = saveNotice.update(saveState, performance.now())
+    slowNotice.hidden = kind !== 'slow'
+    setText(slowNotice, kind === 'slow' ? '正在存檔…' : '')
+    errorNotice.hidden = kind !== 'error'
+    if (kind !== 'error') setText(errorText, '')
+    // 自動重試途中沒有原因，保留上一次的。
+    else if (saveError || !errorText.textContent) {
+      // 這幾種再試也不會成功，不可讓使用者一直等。
+      const isStuck = ['outdated', 'missing', 'readonly', 'invalid'].includes(saveError?.code)
+      setText(errorText, `筆記還沒存好，請不要關閉或離開。${isStuck ? '' : '系統會自動再試。'}${saveError?.message ?? ''}`)
+    }
+    if (kind === 'none' && saveState !== 'saved') later('save', () => renderSave(controller.state), SLOW_SAVE_MILLIS)
+  }
+
+  function renderSuggestions({ suggestions, readOnly }) {
+    suggestionBar.hidden = readOnly || suggestions.length === 0
+    if (suggestions === shownSuggestions) return
+    shownSuggestions = suggestions
+    suggestionList.replaceChildren(...suggestions.map(({ name: label, lines }, index) =>
+      h('button', { type: 'button', class: 'suggestion', on: { click: () => quiet(controller.acceptSuggestion(index)) } },
+        linesThumbnail(lines, 64, 36), h('span', { text: label }))))
+    if (suggestionBar.hidden) return
+    suggestionList.scrollLeft = 0
+    // 平常在上方，手才不會擋住。剛畫好的符號就在那裡時，改放在下方。
+    suggestionBar.dataset.side = suggestionsSide(strokeTop, suggestionBar.offsetHeight + 2 * BAR_MARGIN)
+  }
+
+  function renderSelection({ tool, selection, canPaste, readOnly }) {
+    const shown = readOnly ? 'none' : selectionOverlay({
+      tool, count: selection?.ids.length ?? 0, hasRect: Boolean(selection?.rect), canPaste, hintPending,
+    })
+    if (shown !== 'menu' && panel?.anchor === styleOfSelection) closePanel()
+    selectionBar.hidden = shown !== 'menu'
+    pasteButton.hidden = shown !== 'paste'
+    hint.hidden = shown !== 'hint'
+    if (shown === 'hint') later('hint', () => { hintPending = false; render() }, HINT_MILLIS)
+    if (shown !== 'menu') return
+    pasteInBar.disabled = !canPaste
+    const degrees = degreesShown(selection.angle)
+    setText(angleButton, `${degrees}°`)
+    angleButton.setAttribute('aria-label', `旋轉角度，目前 ${degrees} 度`)
+    const { x, y } = selectionBarPosition(
+      selection.rect,
+      { width: selectionBar.offsetWidth, height: selectionBar.offsetHeight },
+      { width: stage.clientWidth, height: stage.clientHeight },
+      BAR_MARGIN,
+    )
+    selectionBar.style.transform = `translate(${x}px, ${y}px)`
+  }
+
+  // 捲動時狀態變得很頻繁，一格畫面只更新一次。
+  let frame = 0
+  const scheduleRender = () => {
+    frame ||= requestAnimationFrame(() => { frame = 0; render() })
+  }
+  controller.addEventListener('change', scheduleRender, { signal })
+  controller.addEventListener('failed', () => toast('剛才的操作沒有完成，請再試一次'), { signal })
+
+  // ---- 書寫中忽略手掌 ----
+
+  const guard = new PalmGuard()
+  let ignoresClick = false
+  // 電腦檢查時可以用滑鼠寫字，與 view/PageView.js 相同。
+  const allowsMouse = new URLSearchParams(location.search).has('mouse')
+  const isPen = ({ pointerType }) => pointerType === 'pen' || (allowsMouse && pointerType === 'mouse')
+  const passive = { capture: true, passive: true, signal }
+  const topOf = (event) => event.clientY - stage.getBoundingClientRect().top
+
+  root.addEventListener('pointerdown', (event) => {
+    const now = performance.now()
+    ignoresClick = false
+    if (viewHost.contains(event.target)) {
+      if (!isPen(event)) return
+      guard.penDown(now)
+      if (now - lastPenAt > SYMBOL_PAUSE_MILLIS) strokeTop = null
+      lastPenAt = now
+      strokeTop = Math.min(strokeTop ?? Infinity, topOf(event))
+      // 點其他地方繼續寫，選項就消失。
+      controller.dismissSuggestions()
+      if (controller.state.tool === 'lasso' && hintPending) {
+        hintPending = false
+        scheduleRender()
+      }
+    } else if (event.pointerType === 'touch') {
+      ignoresClick = !guard.touchDown(event.pointerId, now)
+    }
+  }, passive)
+  root.addEventListener('pointermove', (event) => {
+    if (!isPen(event) || event.buttons === 0 || !viewHost.contains(event.target)) return
+    lastPenAt = performance.now()
+    guard.penMove(lastPenAt)
+    strokeTop = Math.min(strokeTop ?? Infinity, topOf(event))
+  }, passive)
+  // 筆可能在畫面外提起。
+  const onUp = (event) => {
+    if (isPen(event)) guard.penUp(performance.now())
+    else if (event.pointerType === 'touch' && !viewHost.contains(event.target)) {
+      ignoresClick = !guard.touchUp(event.pointerId, performance.now())
+    }
+  }
+  document.addEventListener('pointerup', onUp, passive)
+  document.addEventListener('pointercancel', onUp, passive)
+  // 拉桿等元件不等 click 就會改變，所以從一開始就擋住。
+  root.addEventListener('touchstart', (event) => {
+    if (viewHost.contains(event.target) || !guard.isWriting(performance.now())) return
+    if ([...event.changedTouches].some((touch) => touch.touchType === 'stylus')) return
+    event.preventDefault()
+    event.stopPropagation()
+  }, { capture: true, passive: false, signal })
+  root.addEventListener('click', (event) => {
+    // 鍵盤與螢幕閱讀器的點擊沒有次數。
+    if (!ignoresClick || event.detail === 0) return
+    event.preventDefault()
+    event.stopPropagation()
+  }, { capture: true, signal })
+
+  // ---- 鍵盤 ----
+
+  const editing = {
+    undo: () => controller.undo(),
+    redo: () => controller.redo(),
+    copy: () => controller.selectionCopy(),
+    cut: () => controller.selectionCut(),
+    paste: () => controller.paste(),
+    delete: () => controller.selectionDelete(),
+  }
+  document.addEventListener('keydown', (event) => {
+    // 對話框與選單自己處理按鍵。
+    if (event.defaultPrevented || document.querySelector('dialog[open]')) return
+    const action = shortcutOf(event)
+    if (!action) return
+    if (action === 'escape') {
+      if (overview) overview.escape()
+      else if (panel) closePanel()
+      else controller.clearSelection()
+      return
+    }
+    const { selection, canPaste, readOnly } = controller.state
+    if (readOnly || (overview && action !== 'undo' && action !== 'redo')) return
+    if (['copy', 'cut', 'delete'].includes(action) && !selection) return
+    if (action === 'paste' && !canPaste) return
+    event.preventDefault()
+    if (editing[action]) quiet(editing[action]())
+    else if (!event.repeat) press(action.startsWith('pen-') ? Number(action.slice(4)) : action)
+  }, { signal })
+
+  // ---- 開始 ----
+
+  controller.setPenStyle(activePen(prefs))
+  controller.setEraserSize(prefs.eraserMm)
+  controller.setRecognition({ shapes: prefs.shapes, circuits: prefs.circuits })
+  // 一律從筆開始，避免一打開就誤擦。
+  controller.setTool('pen')
+  window.addEventListener('resize', scheduleRender, { signal })
+  host.append(root)
+  render()
+
+  return {
+    viewHost,
+    destroy() {
+      closePanel()
+      overview?.destroy()
+      overview = null
+      listeners.abort()
+      timers.forEach(clearTimeout)
+      cancelAnimationFrame(frame)
+      hideToast()
+      root.remove()
+    },
+  }
+}

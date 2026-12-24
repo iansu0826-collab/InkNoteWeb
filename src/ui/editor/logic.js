@@ -1,0 +1,151 @@
+/** 編輯畫面的判斷與文字。純計算，不碰 DOM。 */
+
+/** 輸入的角度，換算成 0 到 359。不是整數時為 null。 */
+export function parseDegrees(text) {
+  const trimmed = text.trim().replace(/°$/, '')
+  return /^[+-]?\d+$/.test(trimmed) ? ((Number(trimmed) % 360) + 360) % 360 : null
+}
+
+/** 顯示用的角度，0 到 359。角度不一致（null）時從 0 度顯示。 */
+export const degreesShown = (radians) => ((Math.round(((radians ?? 0) * 180) / Math.PI) % 360) + 360) % 360
+
+/** 留出 margin。空間不夠時縮小留白，但起點一定在畫布內。 */
+function clamped(start, length, available, margin) {
+  const space = Math.max(available - length, 0)
+  const edge = Math.min(margin, space / 2)
+  return Math.round(Math.min(Math.max(start, edge), space - edge))
+}
+
+/**
+ * 操作列左上角的位置：優先放在選取框上方，放不下時放下方，再放不下就放在框內的底部。
+ * 選取框可能完全捲出畫布，這時停在最近的邊緣。
+ *
+ * @param anchor 選取框 {left,top,right,bottom}，已經包含把手。bar 與 canvas 是 {width,height}。
+ * @param gap 與選取框上緣的距離。
+ */
+export function selectionBarPosition(anchor, bar, canvas, margin, gap = margin) {
+  const lowest = canvas.height - margin - bar.height
+  const above = Math.min(anchor.top - gap - bar.height, lowest)
+  const below = Math.max(anchor.bottom + margin, margin)
+  const y =
+    above >= margin ? above : below <= lowest ? below : Math.min(anchor.bottom - margin - bar.height, lowest)
+  return {
+    x: clamped((anchor.left + anchor.right - bar.width) / 2, bar.width, canvas.width, margin),
+    y: clamped(y, bar.height, canvas.height, margin),
+  }
+}
+
+/** 畫布上與選取有關的介面，同時只顯示一種。 */
+export function selectionOverlay({ tool, count, hasRect, canPaste, hintPending }) {
+  // 拖曳途中沒有位置，這時什麼都不顯示，才不會擋住筆跡。
+  if (count > 0) return hasRect ? 'menu' : 'none'
+  if (tool !== 'lasso') return 'none'
+  if (canPaste) return 'paste'
+  return hintPending ? 'hint' : 'none'
+}
+
+/** 剛寫的一筆在上緣附近時，電路符號的選項改放下方，才不會擋住。 */
+export const suggestionsSide = (strokeTop, barHeight) =>
+  strokeTop != null && strokeTop < barHeight ? 'bottom' : 'top'
+
+/** 存檔中超過多久才提示。 */
+export const SLOW_SAVE_MILLIS = 1000
+
+/** 存檔狀態要不要提示。出錯後一直顯示到真的存好，自動重試途中不可消失。 */
+export class SaveNotice {
+  #since = null
+  #failed = false
+
+  /** 回傳 'none'、'slow' 或 'error'。 */
+  update(saveState, now) {
+    if (saveState === 'saved') {
+      this.#since = null
+      this.#failed = false
+      return 'none'
+    }
+    if (saveState === 'error') this.#failed = true
+    this.#since ??= now
+    if (this.#failed) return 'error'
+    return now - this.#since >= SLOW_SAVE_MILLIS ? 'slow' : 'none'
+  }
+}
+
+/** 寫完一筆後多久內仍當成在書寫。字的筆畫之間手掌一直靠著。 */
+const WRITING_TAIL_MILLIS = 500
+/** 筆壓在螢幕上會一直送出事件。太久沒有消息代表漏掉了提筆，不可一直擋住。 */
+const PEN_LOST_MILLIS = 3000
+
+/** 書寫中忽略手指與手掌，才不會誤觸工具列。 */
+export class PalmGuard {
+  #isDown = false
+  #last = -Infinity
+  /** 正在碰工具列的手指，從什麼時候開始。 */
+  #touches = new Map()
+
+  penDown(now) {
+    this.#isDown = true
+    this.#last = now
+  }
+
+  penMove(now) {
+    if (this.#isDown) this.#last = now
+  }
+
+  penUp(now) {
+    if (this.#isDown) this.#last = now
+    this.#isDown = false
+  }
+
+  isWriting(now) {
+    return now - this.#last <= (this.#isDown ? PEN_LOST_MILLIS : WRITING_TAIL_MILLIS)
+  }
+
+  /** 手指碰到工具列。回傳 false 代表要忽略。 */
+  touchDown(id, now) {
+    const isAllowed = !this.isWriting(now)
+    if (isAllowed) this.#touches.set(id, now)
+    return isAllowed
+  }
+
+  /** 手指離開。先放手掌、再開始寫的也不算點擊。 */
+  touchUp(id, now) {
+    const since = this.#touches.get(id)
+    this.#touches.delete(id)
+    return since != null && !this.isWriting(now) && this.#last < since
+  }
+}
+
+const EDITING_KEYS = { c: 'copy', x: 'cut', v: 'paste' }
+const TOOL_KEYS = { p: 'pen', e: 'eraser', l: 'lasso', 1: 'pen-0', 2: 'pen-1', 3: 'pen-2' }
+
+/** 鍵盤快捷鍵代表的動作，沒有時為 null。event 是 KeyboardEvent。 */
+export function shortcutOf({ key, metaKey, ctrlKey, shiftKey, altKey, isComposing }) {
+  if (isComposing || altKey) return null
+  const letter = key.toLowerCase()
+  if (metaKey || ctrlKey) {
+    if (letter === 'z') return shiftKey ? 'redo' : 'undo'
+    if (letter === 'y' && !shiftKey) return 'redo'
+    return shiftKey ? null : (EDITING_KEYS[letter] ?? null)
+  }
+  if (key === 'Delete' || key === 'Backspace') return 'delete'
+  if (key === 'Escape') return 'escape'
+  return shiftKey ? null : (TOOL_KEYS[letter] ?? null)
+}
+
+/** 刪除頁面前的說明。 */
+export function deleteMessage(pageCount, strokeCount) {
+  const pages = pageCount === 1 ? '這一頁' : `這 ${pageCount} 頁`
+  const content = strokeCount > 0 ? `${pages}共 ${strokeCount} 筆筆跡會一起刪除。` : `${pages}沒有筆跡。`
+  return `${content}刪除後可以按「復原」放回來，但離開這本筆記後就無法救回。`
+}
+
+/** 檔名不可含系統保留的字元。 */
+/** 試寫的人複製後傳回來的文字。只有數字，沒有筆記內容。 */
+export function inputReport(stats, environment) {
+  const lines = stats.map((s, i) =>
+    `${i + 1}. ${s.hadTouch ? '手靠著' : '懸空'}　${s.pointsPerSecond} 點/秒　${s.points} 點　${s.millis} 毫秒　密集 ${s.coalescedPerEvent}　預測 ${s.predictedPerEvent}　修正時間 ${s.fixedTimes} 次`)
+  return [`InkNote 書寫診斷`, environment, ...(lines.length ? lines : ['還沒有寫過字'])].join('\n')
+}
+
+export const fileName = (name, extension) =>
+  `${name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim() || '筆記'}.${extension}`

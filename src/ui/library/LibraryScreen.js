@@ -1,0 +1,699 @@
+/** 所有的筆記與資料夾。判斷都在 model.js。 */
+import { hideToast, openMenu, toast } from '../dialog.js'
+import {
+  askColor, askName, askTarget, confirm, confirmForever, explainReadOnly, explainStorage,
+} from './dialogs.js'
+import { h, icon, onLongPress } from './dom.js'
+import {
+  LibrarySnapshot, dateLabel, exportState, folderColor, folderSummary, newNotebookName, pageLabel, reasonOf,
+  shownNotebooks, storageState, topNotice,
+} from './model.js'
+import { loadPreferences, loadView, savePreferences, saveView } from './preferences.js'
+import { Thumbnails } from './thumbnails.js'
+
+/** 很快完成的不顯示進度，畫面才不會閃爍。 */
+const BUSY_DELAY_MILLIS = 300
+/** 只限定副檔名的話，iPad 會把不認得的檔案變成不能選。 */
+const ARCHIVE_TYPES = '.inknote,application/zip,application/octet-stream'
+/** 橫向而且夠寬時側邊欄把清單往右推，其他時候蓋在清單上。 */
+const WIDE = '(min-width: 840px) and (orientation: landscape)'
+
+/**
+ * @param {HTMLElement} host
+ * @param {object} options
+ * @param options.store
+ * @param {(notebookId: number) => any} options.onOpen
+ * @param {(file: File, folderId: number|null) => Promise<any>} options.onImport
+ * @param {(notebookId: number) => Promise<any>} options.onExport
+ * @param {object | (() => Promise<object>)} [options.storageStatus] 給函式時，回到畫面會重新查詢。
+ * @param [options.engine] 有給才畫第一頁的縮圖，可以是 Promise。
+ * @returns {{destroy(): void}}
+ */
+export function mountLibrary(host, { store, onOpen, onImport, onExport, storageStatus, engine }) {
+  const preferences = loadPreferences()
+  const view = loadView()
+  const thumbnails = engine ? new Thumbnails(store, engine) : null
+  const leaving = new AbortController()
+  const { signal } = leaving
+  const wide = matchMedia(WIDE)
+
+  let snapshot = null
+  let status = typeof storageStatus === 'function' ? null : storageStatus
+  let loadFailed = false
+  let message = null
+  let isOverlayOpen = false
+  let isOpening = false
+  let isMenuOpen = false
+  let busyCount = 0
+  let busyTimer = 0
+  let queue = Promise.resolve()
+  let lastPlace = null
+  const exporting = new Set()
+
+  const sidebar = h('nav', { class: 'library-sidebar', 'aria-label': '側邊欄' })
+  const rail = h('nav', { class: 'library-rail', 'aria-label': '區塊' })
+  const bar = h('header', { class: 'library-bar' })
+  const notice = h('div', { class: 'library-notice' })
+  const list = h('div', { class: 'library-list' })
+  const scroller = h('div', { class: 'library-scroller', tabindex: '-1' }, notice, list)
+  const warnings = h('div', { class: 'library-warnings', role: 'alert' })
+  const createButton = h(
+    'button',
+    { class: 'library-create', type: 'button', 'aria-label': '新增筆記', on: { click: createNotebook } },
+    icon('pen'),
+  )
+  const main = h('main', { class: 'library-main' }, bar, scroller, warnings, createButton)
+  const scrim = h('div', { class: 'library-scrim', on: { click: () => showOverlay(false) } })
+  const progress = h('div', { class: 'library-busy', role: 'status', hidden: true }, h('span', { text: '處理中…' }))
+  const picker = h('input', {
+    type: 'file', multiple: true, hidden: true, accept: ARCHIVE_TYPES, 'aria-label': '匯入筆記檔',
+    on: { change: importPicked },
+  })
+  const root = h('div', { class: 'library' }, rail, sidebar, main, scrim, progress, picker)
+
+  // ---- 資料 ----
+
+  const path = () => snapshot?.pathTo(view.folderId) ?? []
+  const currentFolderId = () => path().at(-1)?.id ?? null
+  /** 不在資料夾裡時，新增與匯入都放在最上層。 */
+  const targetFolderId = () => (view.section === 'folders' ? currentFolderId() : null)
+  const shown = () => shownNotebooks(snapshot, { ...view, sort: preferences.sort, folderId: currentFolderId() }, Date.now())
+
+  async function reload() {
+    const read = new LibrarySnapshot(await store.library())
+    if (signal.aborted) return
+    snapshot = read
+    // 這次剛啟動。
+    if (view.folderId === undefined) view.folderId = snapshot.startingFolder(preferences.lastOpened)
+  }
+
+  /** 依呼叫順序一次進行一項，完成後重新讀取清單。回傳是否成功。 */
+  function change(failure, action) {
+    setBusy(1)
+    const run = async () => {
+      let isDone = true
+      try {
+        if (signal.aborted) return false
+        try {
+          await action?.()
+          if (action) message = null
+        } catch (error) {
+          console.error(failure, error)
+          message = `${failure}，${reasonOf(error)}`
+          isDone = false
+        }
+        if (signal.aborted) return isDone
+        try {
+          await reload()
+          loadFailed = false
+        } catch (error) {
+          console.error('清單無法讀取', error)
+          loadFailed = true
+        }
+        return isDone
+      } finally {
+        setBusy(-1)
+        render()
+      }
+    }
+    const result = queue.then(run)
+    queue = result.catch(console.error)
+    return result
+  }
+
+  const refresh = () => change('清單無法讀取')
+
+  function setBusy(step) {
+    busyCount += step
+    if (busyCount > 0) {
+      busyTimer ||= setTimeout(() => { progress.hidden = false }, BUSY_DELAY_MILLIS)
+      return
+    }
+    clearTimeout(busyTimer)
+    busyTimer = 0
+    progress.hidden = true
+  }
+
+  async function refreshStatus() {
+    if (typeof storageStatus !== 'function') return
+    try {
+      status = await storageStatus()
+    } catch (error) {
+      console.warn('無法取得儲存狀態', error)
+      status = null
+    }
+    render()
+  }
+
+  // ---- 操作 ----
+
+  function openNotebook(notebook) {
+    if (isOpening) return
+    isOpening = true
+    // 排隊的期間可能已經刪除了。
+    change('筆記無法打開', async () => {
+      const found = await store.notebook(notebook.id)
+      if (!found || found.deletedAt != null) return
+      preferences.lastOpened = {
+        notebookId: found.id,
+        folderIds: (snapshot?.pathTo(found.folderId) ?? []).map(({ id }) => id),
+      }
+      savePreferences(preferences)
+      await onOpen(found.id)
+    }).finally(() => { isOpening = false })
+  }
+
+  async function createNotebook() {
+    if (!snapshot) return
+    // 以按下的當時所在的資料夾為準。
+    const folderId = targetFolderId()
+    const initial = newNotebookName(shown().map(({ name }) => name), Date.now())
+    const name = await askName({ title: '新增筆記', initial, action: '新增' }, signal)
+    if (name === undefined) return
+    let created = null
+    await change('筆記沒有建立', async () => { created = await store.createNotebook({ name, folderId }) })
+    if (created) openNotebook(created)
+  }
+
+  async function createFolder() {
+    const parentId = currentFolderId()
+    const name = await askName({ title: '新增資料夾', action: '新增' }, signal)
+    if (name !== undefined) change('資料夾沒有建立', () => store.createFolder({ name, parentId }))
+  }
+
+  async function importPicked() {
+    const files = [...picker.files]
+    const folderId = targetFolderId()
+    // 清空後才能再選同一個檔案。
+    picker.value = ''
+    if (!files.length) return
+    const failures = []
+    await change('筆記沒有匯入', async () => {
+      for (const file of files) {
+        try {
+          await onImport(file, folderId)
+        } catch (error) {
+          console.error('筆記沒有匯入', error)
+          failures.push(`「${file.name}」沒有匯入，${reasonOf(error)}`)
+        }
+      }
+    })
+    if (failures.length) message = failures.join('\n')
+    render()
+    const done = files.length - failures.length
+    if (done && !signal.aborted) toast(`已匯入 ${done} 本筆記`)
+  }
+
+  /** 不排進佇列：分享畫面可能開很久，而且要在點擊的當下呼叫。 */
+  async function exportNotebook(notebook) {
+    if (exporting.has(notebook.id)) return
+    exporting.add(notebook.id)
+    render()
+    try {
+      await onExport(notebook.id)
+      message = null
+    } catch (error) {
+      console.error('筆記沒有匯出', error)
+      message = `「${notebook.name}」沒有匯出，${reasonOf(error)}`
+    } finally {
+      exporting.delete(notebook.id)
+      refresh()
+    }
+  }
+
+  async function renameNotebook({ id, name: initial }) {
+    const name = await askName({ title: '重新命名', initial, action: '更改' }, signal)
+    if (name !== undefined && name !== initial) change('名稱沒有更改', () => store.renameNotebook(id, name))
+  }
+
+  async function moveNotebook({ id, name, folderId }) {
+    const current = snapshot.pathTo(folderId).at(-1)?.id ?? null
+    const target = await askTarget({ name, current, targets: snapshot.moveTargets() }, signal)
+    if (target !== undefined) change('筆記沒有移動', () => store.moveNotebook(id, target))
+  }
+
+  async function trashNotebook({ id }) {
+    if (!(await change('筆記沒有刪除', () => store.trashNotebook(id))) || signal.aborted) return
+    toast('已移到最近刪除', { action: '復原', onAction: () => restoreNotebook({ id }) })
+  }
+
+  const restoreNotebook = ({ id }) => change('筆記沒有放回', () => store.restoreNotebook(id))
+
+  async function deleteForever(notebook) {
+    const hasCopy = notebook.exportedAt != null && notebook.exportedRevision === notebook.revision
+    if (await confirmForever(notebook, hasCopy, signal)) change('筆記沒有刪除', () => store.deleteForever(notebook.id))
+  }
+
+  async function renameFolder({ id, name: initial }) {
+    const name = await askName({ title: '重新命名', initial, action: '更改' }, signal)
+    if (name !== undefined && name !== initial) change('名稱沒有更改', () => store.renameFolder(id, name))
+  }
+
+  async function colorFolder(folder) {
+    const color = await askColor(folder, signal)
+    if (color !== undefined && color !== folder.color) change('顏色沒有更改', () => store.setFolderColor(folder.id, color))
+  }
+
+  async function moveFolder({ id, name, parentId }) {
+    const current = snapshot.pathTo(parentId).at(-1)?.id ?? null
+    const target = await askTarget({ name, current, targets: snapshot.moveTargets(id) }, signal)
+    if (target !== undefined) change('資料夾沒有移動', () => store.moveFolder(id, target))
+  }
+
+  async function deleteFolder({ id, name }) {
+    const text = '裡面的筆記與資料夾不會刪除，會移到上一層。'
+    if (await confirm({ title: `刪除資料夾「${name}」？`, text, action: '刪除' }, signal)) {
+      change('資料夾沒有刪除', () => store.deleteFolder(id))
+    }
+  }
+
+  // ---- 換地方 ----
+
+  function show(section, { folderId = view.folderId, onlyDue = false } = {}) {
+    Object.assign(view, { section, folderId, onlyDue })
+    isOverlayOpen = false
+    // 目前的資料夾在側邊欄一定要看得到。
+    for (const folder of path().slice(0, -1)) view.expanded.add(folder.id)
+    saveView(view)
+    render()
+  }
+
+  const openFolder = (folderId) => show('folders', { folderId })
+
+  function toggleSidebar() {
+    if (!wide.matches) return showOverlay(!isOverlayOpen)
+    view.isSidebarOpen = !view.isSidebarOpen
+    saveView(view)
+    render()
+    focusMenuButton()
+  }
+
+  function showOverlay(isOpen) {
+    isOverlayOpen = isOpen
+    render()
+    focusMenuButton()
+  }
+
+  /** 三個展開與收起的按鈕，同時只看得到一個。 */
+  function focusMenuButton() {
+    const buttons = [...root.querySelectorAll('[data-key="menu"], [data-key="bar-menu"]')]
+    buttons.find((it) => it.getClientRects().length && !it.closest('[inert]'))?.focus()
+  }
+
+  // ---- 選單 ----
+
+  /** @param {([string, () => void, object?] | null)[]} entries null 是分隔線 */
+  async function choose(anchor, entries) {
+    if (isMenuOpen) return
+    isMenuOpen = true
+    let run = null
+    try {
+      const items = entries.map((entry) => entry && { label: entry[0], value: entry[1], ...entry[2] })
+      run = await openMenu(anchor, items, { signal })
+    } finally {
+      isMenuOpen = false
+    }
+    run?.()
+  }
+
+  const DANGER = { kind: 'danger' }
+
+  const notebookMenu = (notebook) => [
+    ['匯出備份…', () => exportNotebook(notebook)],
+    ['重新命名…', () => renameNotebook(notebook)],
+    ['移動到…', () => moveNotebook(notebook)],
+    ...(notebook.readOnly ? [['為什麼只能看？', () => explainReadOnly(signal)]] : []),
+    null,
+    ['刪除', () => trashNotebook(notebook), DANGER],
+  ]
+
+  const trashMenu = (notebook) => [
+    ['放回', () => restoreNotebook(notebook)],
+    null,
+    ['永久刪除…', () => deleteForever(notebook), DANGER],
+  ]
+
+  const folderMenu = (folder) => [
+    ['重新命名…', () => renameFolder(folder)],
+    ['顏色…', () => colorFolder(folder)],
+    ['移動到…', () => moveFolder(folder)],
+    null,
+    ['刪除資料夾…', () => deleteFolder(folder), DANGER],
+  ]
+
+  function moreMenu() {
+    const sort = (key) => () => {
+      preferences.sort = key
+      savePreferences(preferences)
+      render()
+    }
+    return [
+      ...(view.section === 'folders' ? [['新增資料夾…', createFolder]] : []),
+      ['匯入筆記檔…', () => picker.click()],
+      null,
+      ['依最近修改排序', sort('modified'), { checked: preferences.sort === 'modified' }],
+      ['依名稱排序', sort('name'), { checked: preferences.sort === 'name' }],
+    ]
+  }
+
+  const showStorage = () => explainStorage(status, (snapshot?.notebooks.length ?? 0) > 0, signal)
+
+  // ---- 畫面 ----
+
+  const iconButton = (name, label, key, run, props = {}) =>
+    h('button', { class: 'icon-button', type: 'button', 'aria-label': label, 'data-key': key, on: { click: run }, ...props }, icon(name))
+
+  /** 打開選單的「⋯」，不必懸停就看得到。 */
+  const moreButton = (name, key, entries) =>
+    iconButton('more', `「${name}」的選項`, key, (event) => choose(event.currentTarget, entries), { 'aria-haspopup': 'menu' })
+
+  /** 重畫整個畫面，捲動位置與焦點不變。 */
+  function render() {
+    if (signal.aborted) return
+    const hadFocus = root.contains(document.activeElement)
+    const key = hadFocus ? document.activeElement.dataset.key : null
+    const isPushed = wide.matches && view.isSidebarOpen
+    if (wide.matches) isOverlayOpen = false
+    root.classList.toggle('is-pushed', isPushed)
+    root.classList.toggle('is-covered', isOverlayOpen)
+
+    renderRail()
+    renderSidebar()
+    renderBar()
+    renderNotice()
+    renderList()
+    renderWarnings()
+    createButton.hidden = !snapshot || view.section === 'trash'
+    sidebar.inert = !isPushed && !isOverlayOpen
+    rail.inert = isPushed || isOverlayOpen
+    main.inert = isOverlayOpen
+
+    const place = `${view.section}/${currentFolderId()}/${view.onlyDue}`
+    if (snapshot && place !== lastPlace) {
+      if (lastPlace !== null) scroller.scrollTop = 0
+      lastPlace = place
+    }
+    if (hadFocus && !root.contains(document.activeElement)) {
+      const same = key && [...root.querySelectorAll('[data-key]')].find((it) => it.dataset.key === key && !it.closest('[inert]'))
+      ;(same || scroller).focus({ preventScroll: true })
+    }
+  }
+
+  function renderRail() {
+    const { level, label } = storageState(status)
+    const item = (name, text, section, run) =>
+      iconButton(name, text, `rail-${section}`, run, {
+        class: `rail-button${view.section === section ? ' is-selected' : ''}`,
+        'aria-current': view.section === section ? 'page' : null,
+      })
+    rail.replaceChildren(
+      iconButton('menu', '展開側邊欄', 'menu', toggleSidebar),
+      item('notes', '所有筆記', 'all', () => show('all')),
+      item('trash', '最近刪除', 'trash', () => show('trash')),
+      h('hr', { class: 'dotted' }),
+      item('folder', '資料夾', 'folders', () => openFolder(null)),
+      h('span', { class: 'spacer' }),
+      iconButton('shield', label, 'rail-storage', showStorage, { class: `rail-button storage is-${level}` }),
+    )
+  }
+
+  function sideRow({ key, name, text, count, isSelected, run, indent = 0, color, toggle }) {
+    return h(
+      'li',
+      { class: `side-row${isSelected ? ' is-selected' : ''}`, style: { '--indent': Math.min(indent, 5) } },
+      toggle,
+      h(
+        'button',
+        {
+          type: 'button', class: 'side-open', 'data-key': key,
+          'aria-current': isSelected ? 'page' : null, on: { click: run },
+          style: color ? { '--folder': color } : {},
+        },
+        icon(name, color ? 'is-filled' : ''),
+        h('span', { class: 'side-name', text }),
+        count != null && h('span', { class: 'side-count' }, `${count}`, h('span', { class: 'visually-hidden', text: ' 本' })),
+      ),
+    )
+  }
+
+  function toggleButton({ folder, isExpanded }) {
+    const run = () => {
+      if (isExpanded) view.expanded.delete(folder.id)
+      else view.expanded.add(folder.id)
+      saveView(view)
+      render()
+    }
+    const label = `「${folder.name}」裡的資料夾`
+    return iconButton(isExpanded ? 'expanded' : 'collapsed', label, `toggle-${folder.id}`, run, { 'aria-expanded': String(isExpanded) })
+  }
+
+  function renderSidebar() {
+    const isInFolders = view.section === 'folders'
+    const { level, label } = storageState(status)
+    sidebar.replaceChildren(
+      iconButton('menu', '收起側邊欄', 'menu', toggleSidebar),
+      h(
+        'ul',
+        {},
+        sideRow({ key: 'all', name: 'notes', text: '所有筆記', count: snapshot?.active.length, isSelected: view.section === 'all', run: () => show('all') }),
+        sideRow({ key: 'trash', name: 'trash', text: '最近刪除', count: snapshot?.trashed.length, isSelected: view.section === 'trash', run: () => show('trash') }),
+      ),
+      h('hr', { class: 'dotted' }),
+      h(
+        'ul',
+        {},
+        sideRow({
+          key: 'folders', name: 'folder', text: '資料夾', count: snapshot?.notebooksIn(null).length,
+          isSelected: isInFolders && currentFolderId() === null, run: () => openFolder(null),
+        }),
+        ...(snapshot?.folderRows(view.expanded) ?? []).map((row) =>
+          sideRow({
+            key: `side-${row.folder.id}`, name: 'folder', text: row.folder.name, count: row.count,
+            indent: row.depth + 1, color: folderColor(row.folder.color),
+            isSelected: isInFolders && currentFolderId() === row.folder.id,
+            run: () => openFolder(row.folder.id),
+            toggle: row.hasChildren ? toggleButton(row) : h('span', { class: 'side-gap' }),
+          }),
+        ),
+      ),
+      h('span', { class: 'spacer' }),
+      h(
+        'button',
+        { type: 'button', class: `side-open storage is-${level}`, 'data-key': 'storage', on: { click: showStorage } },
+        icon('shield'),
+        h('span', { class: 'side-name', text: label }),
+      ),
+    )
+  }
+
+  function renderBar() {
+    const crumbs = h('nav', { class: 'crumbs', 'aria-label': '目前位置' })
+    const places =
+      view.section === 'folders'
+        ? [{ id: null, name: '資料夾' }, ...path()]
+        : [{ name: view.section === 'all' ? '所有筆記' : '最近刪除' }]
+    places.forEach(({ id, name }, index) => {
+      if (index === places.length - 1) crumbs.append(h('h1', { class: 'crumb', text: name }))
+      else {
+        crumbs.append(
+          h('button', { type: 'button', class: 'crumb', 'data-key': `crumb-${id}`, text: name, on: { click: () => openFolder(id) } }),
+          h('span', { class: 'crumb-mark', 'aria-hidden': 'true', text: '›' }),
+        )
+      }
+    })
+    const hasMore = snapshot && view.section !== 'trash'
+    bar.replaceChildren(
+      h('span', { class: 'bar-menu' }, iconButton('menu', '展開側邊欄', 'bar-menu', toggleSidebar)),
+      crumbs,
+      ...(hasMore
+        ? [iconButton('more', '更多', 'more', (event) => choose(event.currentTarget, moreMenu()), { 'aria-haspopup': 'menu' })]
+        : []),
+    )
+    // 層數很多時要看得到目前這一層。
+    crumbs.scrollLeft = crumbs.scrollWidth
+  }
+
+  const textButton = (text, key, run, className = 'button') =>
+    h('button', { type: 'button', class: className, 'data-key': key, text, on: { click: run } })
+
+  function renderNotice() {
+    notice.replaceChildren()
+    if (!snapshot || view.section === 'trash') return
+    if (view.section === 'all' && view.onlyDue) {
+      notice.append(
+        h('div', { class: 'notice-card' },
+          h('p', { text: '只顯示需要匯出的筆記。' }),
+          textButton('顯示全部', 'notice', () => show('all'), 'button is-plain')),
+      )
+      return
+    }
+    const top = topNotice({ snapshot, status, snoozed: preferences.snoozed, now: Date.now() })
+    if (!top) return
+    const later = () => {
+      preferences.snoozed[top.kind] = Date.now()
+      savePreferences(preferences)
+      render()
+    }
+    notice.append(
+      h('div', { class: 'notice-card is-notice' },
+        icon('notice'),
+        h('p', { text: top.text }),
+        h('span', { class: 'notice-actions' },
+          textButton('稍後', 'later', later, 'button is-plain'),
+          top.kind === 'home'
+            ? textButton('怎麼做', 'notice', showStorage)
+            : textButton('查看', 'notice', () => show('all', { onlyDue: true })))),
+    )
+  }
+
+  function folderCard(folder) {
+    const count = snapshot.notebooksIn(folder.id).length
+    const summary = folderSummary(snapshot.foldersIn(folder.id).length, count)
+    const more = moreButton(folder.name, `folder-more-${folder.id}`, folderMenu(folder))
+    const open = h(
+      'button',
+      {
+        type: 'button', class: 'folder-open', 'data-key': `folder-${folder.id}`,
+        'aria-label': `資料夾「${folder.name}」，${summary}`, on: { click: () => openFolder(folder.id) },
+      },
+      h('span', { class: 'folder-paper' }),
+      h('span', { class: 'folder-front' },
+        h('span', { class: 'folder-count', text: `${count}` }),
+        h('span', { class: 'folder-name', text: folder.name })),
+    )
+    onLongPress(open, () => choose(more, folderMenu(folder)))
+    return h('li', { class: 'folder-card', style: { '--folder': folderColor(folder.color) } }, open, more)
+  }
+
+  function notebookCard(notebook, now) {
+    const isTrash = view.section === 'trash'
+    const menu = isTrash ? trashMenu(notebook) : notebookMenu(notebook)
+    const more = moreButton(notebook.name, `more-${notebook.id}`, menu)
+    const detail = isTrash
+      ? `${dateLabel(notebook.deletedAt, now)}刪除・${pageLabel(notebook.pageCount)}`
+      : `${dateLabel(notebook.modifiedAt, now)}・${pageLabel(notebook.pageCount)}`
+    const picture = h('span', { class: 'cover-picture' }, icon('notes'))
+    // 最近刪除的不能打開，點一下也是打開選單。
+    const run = () => (isTrash ? choose(more, menu) : openNotebook(notebook))
+    const cover = h(
+      'button',
+      {
+        type: 'button', class: 'cover', 'data-key': `notebook-${notebook.id}`,
+        'aria-label': `${isTrash ? '選項' : '打開'}「${notebook.name}」${notebook.readOnly ? '，只能看' : ''}`,
+        'aria-haspopup': isTrash ? 'menu' : null, on: { click: run },
+      },
+      picture,
+      notebook.readOnly && h('span', { class: 'cover-badge', text: '只能看' }),
+    )
+    onLongPress(cover, () => choose(more, menu))
+    thumbnails?.show(picture, notebook)
+    return h(
+      'li',
+      { class: 'notebook-card' },
+      cover,
+      h('div', { class: 'card-row' },
+        h('div', { class: 'card-label' }, h('h2', { text: notebook.name }), h('p', { text: detail })),
+        more),
+      !isTrash && exportLine(notebook, now),
+    )
+  }
+
+  /** 需要匯出時是按鈕，其他只是一行字。 */
+  function exportLine(notebook, now) {
+    const { kind, isDue, label } = exportState(notebook, now)
+    if (exporting.has(notebook.id)) return h('p', { class: 'export-line', text: '正在匯出…' })
+    if (!isDue) {
+      return h('p', { class: 'export-line' }, kind === 'current' && icon('check'), h('span', { text: label }))
+    }
+    return h(
+      'button',
+      {
+        type: 'button', class: 'export-line is-due', 'data-key': `export-${notebook.id}`,
+        'aria-label': `匯出「${notebook.name}」，${label}`, on: { click: () => exportNotebook(notebook) },
+      },
+      icon('export'),
+      h('span', { text: label }),
+    )
+  }
+
+  function renderList() {
+    thumbnails?.reset()
+    if (!snapshot) return
+    const now = Date.now()
+    const folders = view.section === 'folders' ? snapshot.foldersIn(currentFolderId()) : []
+    const notebooks = shown()
+    const parts = []
+    if (view.section === 'trash' && notebooks.length) {
+      parts.push(h('p', { class: 'list-note', text: '這裡的筆記會一直保留，直到永久刪除。' }))
+    }
+    if (folders.length) parts.push(h('ul', { class: 'folder-grid', 'aria-label': '資料夾' }, ...folders.map(folderCard)))
+    if (notebooks.length) {
+      parts.push(h('ul', { class: 'notebook-grid', 'aria-label': '筆記' }, ...notebooks.map((it) => notebookCard(it, now))))
+    }
+    if (!folders.length && !notebooks.length) parts.push(h('p', { class: 'list-empty', text: emptyText() }))
+    list.replaceChildren(...parts)
+  }
+
+  function emptyText() {
+    if (view.section === 'trash') return '沒有刪除的筆記。'
+    if (view.section === 'all' && view.onlyDue) return '都匯出好了。'
+    if (view.section === 'folders' && path().length) return '這個資料夾是空的。'
+    return '還沒有筆記。按右下角的筆開始。'
+  }
+
+  function renderWarnings() {
+    const card = (text, action, run) =>
+      h('div', { class: 'warning-card' }, h('p', { text }), textButton(action, `warning-${action}`, run, 'button is-plain'))
+    const cards = []
+    if (loadFailed) cards.push(card('筆記清單無法讀取。筆記仍保留在這台裝置上，沒有刪除。', '再試一次', refresh))
+    if (message) {
+      cards.push(card(message, '知道了', () => {
+        message = null
+        render()
+      }))
+    }
+    // 內容相同時不重建，讀螢幕軟體才不會重複唸。
+    const text = cards.map((it) => it.textContent).join()
+    if (warnings.dataset.text === text) return
+    warnings.dataset.text = text
+    warnings.replaceChildren(...cards)
+  }
+
+  // ---- 開始 ----
+
+  const onKey = (event) => {
+    if (event.key !== 'Escape' || !isOverlayOpen || document.querySelector('dialog[open]')) return
+    event.preventDefault()
+    showOverlay(false)
+  }
+  const onVisible = () => {
+    if (document.visibilityState !== 'visible') return
+    // 「今天」與提醒會隨時間改變，其他分頁也可能改過。
+    refresh()
+    refreshStatus()
+  }
+  document.addEventListener('keydown', onKey, { signal })
+  document.addEventListener('visibilitychange', onVisible, { signal })
+  wide.addEventListener('change', render, { signal })
+  // 自己的操作完成後本來就會重新讀取。
+  const unsubscribe = store.onChange(() => {
+    if (busyCount === 0) refresh()
+  })
+
+  host.append(root)
+  render()
+  refresh()
+  refreshStatus()
+
+  return {
+    destroy() {
+      if (signal.aborted) return
+      leaving.abort()
+      unsubscribe()
+      clearTimeout(busyTimer)
+      thumbnails?.destroy()
+      hideToast()
+      root.remove()
+    },
+  }
+}

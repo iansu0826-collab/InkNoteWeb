@@ -1,0 +1,291 @@
+/* 全站共用：顏色、尺寸、按鈕、欄位、對話框、選單與提示。配色來自三星版的 Color.kt。
+   預設跟著系統切換深淺色；要固定時在 <html> 加 data-theme="light" 或 "dark"。 */
+:root {
+  color-scheme: light dark;
+
+  --primary: light-dark(#00506e, #87cff9);
+  --on-primary: light-dark(#ffffff, #00344a);
+  --primary-container: light-dark(#23759b, #005c7d);
+  --on-primary-container: light-dark(#ffffff, #f4f9ff);
+  --secondary-container: light-dark(#cfeafd, #294351);
+  --on-secondary-container: light-dark(#344d5c, #bdd8ea);
+  --error: light-dark(#ba1a1a, #ffb4ab);
+  --on-error: light-dark(#ffffff, #690005);
+  --error-container: light-dark(#ffdad6, #93000a);
+  --on-error-container: light-dark(#410002, #ffdad6);
+  /* 需要留意但沒有出錯。 */
+  --notice: light-dark(#8a5000, #ffb868);
+
+  --surface: light-dark(#f7f9fd, #101416);
+  --surface-low: light-dark(#f2f4f7, #191c1f);
+  --surface-container: light-dark(#eceef1, #1d2023);
+  --surface-high: light-dark(#e6e8ec, #272a2d);
+  --surface-highest: light-dark(#e0e3e6, #323538);
+  --on-surface: light-dark(#191c1f, #e0e3e6);
+  --on-surface-variant: light-dark(#40484e, #bfc8cf);
+  --outline: light-dark(#70787e, #899298);
+  --outline-variant: light-dark(#bfc8cf, #40484e);
+  --inverse-surface: light-dark(#2d3133, #e0e3e6);
+  --on-inverse-surface: light-dark(#eff1f4, #2d3133);
+  --inverse-primary: light-dark(#87cff9, #00668a);
+  --scrim: rgb(0 0 0 / 0.4);
+
+  /* 選取中與按下的底色，疊在任何表面上都看得出來。 */
+  --selected: color-mix(in srgb, var(--on-surface) 15%, transparent);
+  --hovered: color-mix(in srgb, var(--on-surface) 7%, transparent);
+  --shadow: 0 4px 20px rgb(0 0 0 / 0.22);
+
+  /* 觸控目標的最小邊長。 */
+  --tap: 44px;
+  --radius-s: 10px;
+  --radius-m: 14px;
+  --radius-l: 26px;
+
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+
+  --font: system-ui, -apple-system, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+}
+
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body { height: 100%; }
+html { background: var(--surface); }
+
+body {
+  margin: 0;
+  background: var(--surface);
+  color: var(--on-surface);
+  font: 1rem/1.45 var(--font);
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+  /* 筆尖劃過介面時不可選到文字。 */
+  -webkit-user-select: none;
+  user-select: none;
+  overscroll-behavior: none;
+}
+
+h1, h2, h3, p, ul, ol { margin: 0; padding: 0; }
+ul { list-style: none; }
+[hidden] { display: none !important; }
+
+button, input, select, textarea { font: inherit; color: inherit; }
+
+button {
+  margin: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-touch-callout: none;
+}
+button:disabled { cursor: default; opacity: 0.4; }
+
+:focus-visible { outline: 3px solid var(--primary); outline-offset: 2px; }
+
+.icon { width: 24px; height: 24px; flex: none; display: block; }
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* 按鈕：.button 加上 .is-primary、.is-danger 或 .is-plain（文字按鈕）。 */
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: var(--tap);
+  min-height: var(--tap);
+  padding: 8px 18px;
+  border-radius: 22px;
+  background: var(--surface-highest);
+  font-weight: 600;
+}
+.button.is-primary { background: var(--primary); color: var(--on-primary); }
+.button.is-danger { background: var(--error); color: var(--on-error); }
+.button.is-plain { background: none; color: var(--primary); }
+
+.icon-button {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: var(--tap);
+  height: var(--tap);
+  padding: 0;
+  border-radius: 50%;
+}
+.icon-button[aria-pressed="true"], .icon-button.is-selected { background: var(--selected); }
+
+.button:active:not(:disabled) { filter: brightness(0.9); }
+.icon-button:active:not(:disabled), .button.is-plain:active:not(:disabled) { background: var(--selected); }
+@media (hover: hover) {
+  .icon-button:hover:not(:disabled, .is-selected, [aria-pressed="true"]),
+  .button.is-plain:hover:not(:disabled) { background: var(--hovered); }
+}
+
+/* 欄位至少 16px，Safari 才不會自動放大。 */
+.field { display: grid; gap: 6px; }
+.field > span { font-size: 0.875rem; color: var(--on-surface-variant); }
+.field input, .field select, .field textarea {
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 14px;
+  border: 1px solid var(--outline);
+  border-radius: var(--radius-s);
+  background: var(--surface);
+  font-size: max(1rem, 16px);
+  -webkit-user-select: text;
+  user-select: text;
+}
+.field :is(input, select, textarea):focus {
+  outline: 2px solid var(--primary);
+  outline-offset: -1px;
+  border-color: transparent;
+}
+
+/* 一整列都能點的單選或勾選。 */
+.choice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 48px;
+  padding: 6px 8px;
+  border-radius: var(--radius-s);
+}
+.choice input { flex: none; width: 22px; height: 22px; margin: 0; accent-color: var(--primary); }
+.choice:has(input:focus-visible) { outline: 3px solid var(--primary); }
+.choice input:focus-visible { outline: none; }
+
+/* 對話框。--keyboard 是螢幕鍵盤蓋住的高度，由 dialog.js 設定。 */
+.dialog {
+  position: fixed;
+  inset: 0 0 var(--keyboard, 0px);
+  width: min(460px, 100vw - 32px);
+  height: fit-content;
+  max-width: none;
+  max-height: calc(100dvh - var(--keyboard, 0px) - var(--safe-top) - var(--safe-bottom) - 32px);
+  margin: auto;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-l);
+  background: var(--surface-low);
+  color: inherit;
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+.dialog[open] { display: flex; animation: dialog-in 0.16s ease-out; }
+.dialog::backdrop { background: var(--scrim); }
+.dialog > form {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.dialog-title {
+  padding: 22px 24px 10px;
+  font-size: 1.25rem;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.dialog-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px 24px;
+  overflow-wrap: anywhere;
+}
+.dialog-body > * + * { margin-top: 12px; }
+.dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 14px 20px 18px;
+}
+
+/* 窄畫面改成貼著底部的面板。 */
+@media (max-width: 559px) {
+  .dialog {
+    width: 100vw;
+    margin: auto 0 0;
+    border-radius: var(--radius-l) var(--radius-l) 0 0;
+  }
+  .dialog[open] { animation-name: sheet-in; }
+  .dialog-actions { padding-bottom: calc(18px + max(0px, var(--safe-bottom) - var(--keyboard, 0px))); }
+}
+
+.menu {
+  position: fixed;
+  inset: auto;
+  min-width: 200px;
+  max-width: min(320px, 100vw - 16px);
+  margin: 0;
+  padding: 6px;
+  border: 0;
+  border-radius: var(--radius-m);
+  background: var(--surface-container);
+  color: inherit;
+  box-shadow: var(--shadow);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.menu[open] { animation: fade-in 0.1s ease-out; }
+.menu::backdrop { background: transparent; }
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: var(--tap);
+  padding: 8px 14px;
+  border-radius: 8px;
+  text-align: start;
+}
+.menu-item.is-danger { color: var(--error); }
+.menu-item:active:not(:disabled) { background: var(--selected); }
+.menu-item:focus-visible { outline-offset: -3px; }
+@media (hover: hover) { .menu-item:hover:not(:disabled) { background: var(--hovered); } }
+.menu-mark { flex: none; width: 1.1em; color: var(--primary); font-weight: 700; }
+.menu-separator { height: 1px; margin: 6px 8px; background: var(--outline-variant); }
+
+.toast {
+  position: fixed;
+  inset: auto 0 calc(24px + var(--safe-bottom));
+  display: none;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  max-width: min(520px, 100vw - 32px);
+  margin: 0 auto;
+  padding: 6px 20px;
+  min-height: 48px;
+  border: 0;
+  border-radius: 24px;
+  background: var(--inverse-surface);
+  color: var(--on-inverse-surface);
+  box-shadow: var(--shadow);
+}
+.toast:popover-open { display: flex; animation: fade-in 0.15s ease-out; }
+.toast .button { color: var(--inverse-primary); margin-inline-end: -12px; }
+
+@keyframes dialog-in { from { opacity: 0; transform: scale(0.96); } }
+@keyframes sheet-in { from { transform: translateY(40%); opacity: 0; } }
+@keyframes fade-in { from { opacity: 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after, ::backdrop { animation: none !important; transition: none !important; }
+}

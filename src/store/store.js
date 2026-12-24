@@ -1,0 +1,552 @@
+import { prepareChanges, planChanges } from './apply.js';
+import { Connection, result } from './connection.js';
+import { StoreError } from './errors.js';
+import { byPosition, cleanName, pageRow, strokeOf, strokeRow } from './rows.js';
+
+export { StoreError } from './errors.js';
+
+/** 每次開啟領走的編號數量。沒用完的不會再使用，編號的上限足夠開啟五億次。 */
+const ID_BLOCK = 2 ** 24;
+const CHANNEL = 'inknote-library';
+const CONTENT = ['notebooks', 'pages', 'strokes'];
+
+/** 記住最近幾次 apply，重試時才認得出已經寫入過。要多於重試期間其他分頁可能寫入的次數。 */
+const MAX_RECENT = 32;
+/** 讓出資料庫之前，最多等呼叫的人把還沒送出的內容交出來多久。 */
+const HANDOVER_MILLIS = 3000;
+
+/**
+ * 筆記的唯一存取入口。所有錯誤都是 StoreError。
+ *
+ * @param stallMillis 資料庫這麼久沒有任何回應就重新連線再試一次。
+ * @param database 測試用，見 Connection。
+ */
+export async function openStore({ indexedDB = globalThis.indexedDB, now = Date.now, stallMillis, database } = {}) {
+  const store = new Store(indexedDB, now, { stallMillis, ...database });
+  try {
+    await store.start();
+  } catch (error) {
+    await store.close();
+    throw error;
+  }
+  return store;
+}
+
+class Store {
+  #connection;
+  #now;
+  #channel = null;
+  #listeners = new Set();
+  /** 之前的寫入都結束時完成，不會失敗。 */
+  #writes = Promise.resolve();
+  /** 進行中的 setLastPage 都結束時完成，不會失敗。 */
+  #marks = Promise.resolve();
+  #handovers = new Set();
+  #isYielding = false;
+  /** 不能再使用的原因，null 代表正常。 */
+  #stopped = null;
+  #nextId = 0;
+  #endId = 0;
+
+  constructor(indexedDB, now, database) {
+    this.#now = now;
+    this.#connection = new Connection(indexedDB, () => this.#giveWay(), database);
+  }
+
+  async start() {
+    await this.#connection.run(['meta'], 'readonly', (table) => result(table('meta').get('nextId')));
+    try {
+      await this.#claimIds(1);
+    } catch (error) {
+      // 空間不足時仍要能看、匯出與刪除筆記。釋出空間後會再領一次。
+      console.error('無法領取編號', error);
+    }
+    if (typeof BroadcastChannel === 'function') {
+      this.#channel = new BroadcastChannel(CHANNEL);
+      this.#channel.onmessage = ({ data }) => this.#emit({ ...data, remote: true });
+      this.#channel.unref?.();
+    }
+  }
+
+  // ---- 清單 ----
+
+  library() {
+    return this.#read(['notebooks', 'folders', 'pages'], async (table) => {
+      const [notebooks, folders, pages] = await Promise.all(
+        ['notebooks', 'folders', 'pages'].map((name) => result(table(name).getAll())),
+      );
+      const counts = new Map();
+      pages.forEach((page) => counts.set(page.notebookId, (counts.get(page.notebookId) ?? 0) + 1));
+      return { notebooks: notebooks.map((it) => ({ ...it, pageCount: counts.get(it.id) ?? 0 })), folders };
+    });
+  }
+
+  async createNotebook({ name, folderId = null }) {
+    const cleaned = cleanName(name);
+    const uid = crypto.randomUUID();
+    const time = this.#now();
+    return this.#create(2, ['notebooks', 'folders', 'pages'], async (table, id) => {
+      const [existing, folder] = await Promise.all([
+        result(table('notebooks').get(id)),
+        folderId === null ? null : result(table('folders').get(folderId)),
+      ]);
+      if (existing) return existing;
+      const notebook = newNotebook({
+        id,
+        uid,
+        name: cleaned,
+        // 剛在別的分頁刪除的話放在最上層。
+        folderId: folder?.id ?? null,
+        createdAt: time,
+        modifiedAt: time,
+      });
+      table('notebooks').put(notebook);
+      table('pages').put(pageRow({ id: id + 1, createdAt: time, style: 'blank' }, id, 0));
+      return notebook;
+    });
+  }
+
+  /** 名稱也寫在匯出的檔案裡，所以算是改變內容。 */
+  async renameNotebook(id, name) {
+    const cleaned = cleanName(name);
+    const time = this.#now();
+    return this.#updateNotebook(id, (notebook) => ({
+      ...notebook,
+      name: cleaned,
+      modifiedAt: time,
+      revision: notebook.revision + 1,
+    }));
+  }
+
+  moveNotebook(id, folderId) {
+    return this.#updateNotebook(id, (notebook, folders) => {
+      if (folderId !== null && !folders.has(folderId)) throw new StoreError('missing', '找不到資料夾');
+      return { ...notebook, folderId };
+    });
+  }
+
+  /** 移到最近刪除，內容都還在。 */
+  async trashNotebook(id) {
+    const deletedAt = this.#now();
+    return this.#updateNotebook(id, (notebook) => ({ ...notebook, deletedAt }));
+  }
+
+  /** 原本的資料夾已經不在時，放回最上層。 */
+  restoreNotebook(id) {
+    return this.#updateNotebook(id, (notebook, folders) => ({
+      ...notebook,
+      folderId: folders.has(notebook.folderId) ? notebook.folderId : null,
+      deletedAt: null,
+    }));
+  }
+
+  /** 無法復原。已經不在時不算錯誤。 */
+  deleteForever(id) {
+    return this.#write([...CONTENT, 'originals'], id, async (table) => {
+      const [notebook, pageIds] = await Promise.all([
+        result(table('notebooks').get(id)),
+        result(table('pages').index('notebookId').getAllKeys(id)),
+      ]);
+      if (!notebook) return;
+      if (notebook.deletedAt === null) throw new StoreError('invalid', '只能永久刪除最近刪除中的筆記');
+      const strokes = table('strokes');
+      const keys = await Promise.all(pageIds.map((pageId) => result(strokes.index('pageId').getAllKeys(pageId))));
+      keys.flat().forEach((key) => strokes.delete(key));
+      pageIds.forEach((pageId) => table('pages').delete(pageId));
+      table('originals').delete(id);
+      table('notebooks').delete(id);
+    });
+  }
+
+  async createFolder({ name, parentId = null }) {
+    const cleaned = cleanName(name);
+    const createdAt = this.#now();
+    return this.#create(1, ['folders'], async (table, id) => {
+      const parent = parentId === null ? null : await result(table('folders').get(parentId));
+      const folder = { id, name: cleaned, parentId: parent?.id ?? null, color: null, createdAt };
+      table('folders').put(folder);
+      return folder;
+    });
+  }
+
+  async renameFolder(id, name) {
+    const cleaned = cleanName(name);
+    return this.#updateFolder(id, (folder) => ({ ...folder, name: cleaned }));
+  }
+
+  /** null 是預設的顏色。 */
+  setFolderColor(id, color) {
+    return this.#updateFolder(id, (folder) => ({ ...folder, color: color ?? null }));
+  }
+
+  /** 移進自己底下的話，整組都會從清單中消失。 */
+  moveFolder(id, parentId) {
+    return this.#updateFolder(id, (folder, folders) => {
+      if (parentId !== null && !folders.has(parentId)) throw new StoreError('missing', '找不到資料夾');
+      const seen = new Set();
+      for (let next = parentId; next !== null && !seen.has(next); next = folders.get(next)?.parentId ?? null) {
+        if (next === id) throw new StoreError('invalid', '不能把資料夾移到自己裡面');
+        seen.add(next);
+      }
+      return { ...folder, parentId };
+    });
+  }
+
+  /** 裡面的筆記（包含最近刪除的）與子資料夾移到上一層。 */
+  deleteFolder(id) {
+    return this.#write(['folders', 'notebooks'], null, async (table) => {
+      const [folder, folders, notebooks] = await Promise.all([
+        result(table('folders').get(id)),
+        result(table('folders').getAll()),
+        result(table('notebooks').getAll()),
+      ]);
+      if (!folder) return;
+      const { parentId } = folder;
+      folders.filter((it) => it.parentId === id).forEach((it) => table('folders').put({ ...it, parentId }));
+      notebooks.filter((it) => it.folderId === id).forEach((it) => table('notebooks').put({ ...it, folderId: parentId }));
+      table('folders').delete(id);
+    });
+  }
+
+  // ---- 一本筆記 ----
+
+  /** 找不到時為 null。 */
+  notebook(id) {
+    return this.#read(['notebooks'], async (table) => (await result(table('notebooks').get(id))) ?? null);
+  }
+
+  pages(notebookId) {
+    return this.#read(['pages'], async (table) =>
+      (await result(table('pages').index('notebookId').getAll(notebookId))).sort(byPosition),
+    );
+  }
+
+  strokes(pageId) {
+    return this.#read(['strokes'], async (table) =>
+      (await result(table('strokes').index('pageId').getAll(pageId))).map(strokeOf),
+    );
+  }
+
+  reserveIds(count) {
+    this.#requireOpen();
+    if (!Number.isSafeInteger(count) || count < 0) throw new StoreError('invalid', `不正確的數量：${count}`);
+    if (this.#nextId + count > this.#endId) {
+      // 開啟時空間不足才會這樣。再領一次，下次就能使用。
+      this.#queue(() => this.#claimIds(count)).catch(() => {});
+      throw new StoreError('quota');
+    }
+    const first = this.#nextId;
+    this.#nextId += count;
+    return first;
+  }
+
+  /** 全部成功或完全不變。依呼叫順序寫入。 */
+  async apply(notebookId, changes) {
+    const time = this.#now();
+    const prepared = prepareChanges(changes, time);
+    const maxId = prepared.reduce(
+      (max, { pageId, added = [] }) => added.reduce((most, row) => Math.max(most, row.id), Math.max(max, pageId)),
+      0,
+    );
+    const token = crypto.randomUUID();
+    return this.#write([...CONTENT, 'meta'], notebookId, async (table) => {
+      const [notebook, pages, nextId, recent] = await Promise.all([
+        result(table('notebooks').get(notebookId)),
+        result(table('pages').index('notebookId').getAll(notebookId)),
+        result(table('meta').get('nextId')),
+        result(table('meta').get('recentWrites')),
+      ]);
+      if (!notebook) throw new StoreError('missing', '這本筆記已經刪除');
+      const tokens = recent?.value ?? [];
+      // 上一次其實已經寫入。再套用一次的話，「移到某頁後面，再刪除那一頁」之類的順序會不同。
+      if (tokens.includes(token)) return notebook;
+      if (notebook.readOnly) throw new StoreError('readonly');
+      const known = new Set(pages.map((page) => page.id));
+      const foreign = [...new Set(prepared.map((it) => it.pageId))].filter((id) => !known.has(id));
+      const deleted = [...new Set(prepared.filter((it) => it.type === 'deletePage').map((it) => it.pageId))];
+      const [others, keys] = await Promise.all([
+        Promise.all(foreign.map((id) => result(table('pages').get(id)))),
+        Promise.all(deleted.map((id) => result(table('strokes').index('pageId').getAllKeys(id)))),
+      ]);
+      if (others.some(Boolean)) throw new StoreError('invalid', '頁面屬於另一本筆記');
+
+      const strokeIds = new Map(deleted.map((id, index) => [id, keys[index].map((key) => key[1])]));
+      const blankId = this.#nextId < this.#endId ? this.#nextId : null;
+      const plan = planChanges(prepared, notebookId, pages, strokeIds, { now: time, blankId });
+      if (!plan.touched) return notebook;
+      if (plan.pages.some((page) => page.id === blankId)) this.#nextId++;
+      for (const { store, key, value } of plan.writes) {
+        if (value) table(store).put(value);
+        else table(store).delete(key);
+      }
+      // 不是由 reserveIds 取得的編號，之後也不可再發出去。
+      if (maxId >= nextId.value) table('meta').put({ key: 'nextId', value: maxId + 1 });
+      const updated = {
+        ...notebook,
+        modifiedAt: time,
+        revision: notebook.revision + 1,
+        lastPageId: plan.pages.some((page) => page.id === notebook.lastPageId) ? notebook.lastPageId : null,
+      };
+      table('notebooks').put(updated);
+      table('meta').put({ key: 'recentWrites', value: [...tokens, token].slice(-MAX_RECENT) });
+      return updated;
+    });
+  }
+
+  /** 不算改變內容。頁面已經不在時不記錄。不排進寫入的順序也不重試，卡住時才不會擋住書寫。 */
+  async setLastPage(notebookId, pageId) {
+    this.#requireOpen();
+    const body = async (table) => {
+      const [notebook, page] = await Promise.all([
+        result(table('notebooks').get(notebookId)),
+        result(table('pages').get(pageId)),
+      ]);
+      if (!notebook || page?.notebookId !== notebookId || notebook.lastPageId === pageId) return;
+      table('notebooks').put({ ...notebook, lastPageId: pageId });
+    };
+    const task = this.#writes.then(() =>
+      this.#connection.run(['notebooks', 'pages'], 'readwrite', body, { attempts: 1 }),
+    );
+    this.#marks = Promise.allSettled([this.#marks, task]);
+    return task;
+  }
+
+  // ---- 匯入與匯出 ----
+
+  async importArchive(parsed, folderId, originalBlob) {
+    const readOnly = parsed.unsupported.length > 0 || parsed.pages.some((page) => page.unsupported?.length > 0);
+    if (readOnly && !originalBlob) throw new StoreError('invalid', '沒有原檔，無法匯入只能檢視的筆記');
+    // 讀成位元組再存。Safari 存 Blob 時可能只記住來源檔案，之後就讀不到。
+    const original = readOnly ? { bytes: await originalBlob.arrayBuffer(), type: originalBlob.type } : null;
+    const newUid = crypto.randomUUID();
+    const contents = parsed.pages.length > 0 ? parsed.pages : [{ style: 'blank', createdAt: parsed.createdAt, strokes: [] }];
+    const count = 1 + contents.length + contents.reduce((sum, page) => sum + page.strokes.length, 0);
+    return this.#create(count, [...CONTENT, 'folders', 'originals'], async (table, id) => {
+      const [notebooks, folder] = await Promise.all([
+        result(table('notebooks').getAll()),
+        folderId == null ? null : result(table('folders').get(folderId)),
+      ]);
+      const existing = notebooks.find((it) => it.id === id);
+      if (existing) return existing;
+      const isKnown = notebooks.some((it) => it.uid === parsed.uid);
+      const notebook = newNotebook({
+        id,
+        uid: isKnown ? newUid : parsed.uid,
+        name: isKnown ? `${parsed.name}（還原）` : parsed.name,
+        folderId: folder?.id ?? null,
+        // 損毀的檔案可能寫得極大，再加 1 就不是準確的整數，之後無法匯出。
+        revision: parsed.revision >= 0 && parsed.revision < 2 ** 50 ? parsed.revision : 1,
+        createdAt: parsed.createdAt,
+        modifiedAt: parsed.modifiedAt,
+        readOnly,
+      });
+      let strokeId = id + 1 + contents.length;
+      contents.forEach((page, position) => {
+        const pageId = id + 1 + position;
+        table('pages').put(pageRow(page, id, position, pageId));
+        page.strokes.forEach((stroke) => table('strokes').put(strokeRow(stroke, pageId, strokeId++)));
+      });
+      if (original) table('originals').put({ notebookId: id, ...original });
+      table('notebooks').put(notebook);
+      return notebook;
+    });
+  }
+
+  exportSource(id) {
+    return this.#read([...CONTENT, 'originals'], async (table) => {
+      const [notebook, original, pages] = await Promise.all([
+        result(table('notebooks').get(id)),
+        result(table('originals').get(id)),
+        result(table('pages').index('notebookId').getAll(id)),
+      ]);
+      if (!notebook) throw new StoreError('missing');
+      if (notebook.readOnly) {
+        if (!original) throw new StoreError('missing', '找不到這本筆記的原檔');
+        return { original: new Blob([original.bytes], { type: original.type }) };
+      }
+      pages.sort(byPosition);
+      const index = table('strokes').index('pageId');
+      const strokes = await Promise.all(pages.map((page) => result(index.getAll(page.id))));
+      const { uid, name, revision, createdAt, modifiedAt } = notebook;
+      return {
+        parsed: {
+          formatVersion: strokes.flat().some((stroke) => stroke.radians !== 0) ? 4 : 1,
+          uid,
+          name,
+          revision,
+          createdAt,
+          modifiedAt,
+          pages: pages.map((page, at) => ({
+            style: page.style,
+            createdAt: page.createdAt,
+            strokes: strokes[at].map((row) => ({ ...strokeOf(row), id: 0 })),
+            unsupported: [],
+          })),
+          unsupported: [],
+        },
+      };
+    });
+  }
+
+  /** @param revision 匯出的檔案內容是哪一個 revision。比上次匯出的舊時不記錄。 */
+  async markExported(id, revision) {
+    const exportedAt = this.#now();
+    return this.#updateNotebook(id, (notebook) =>
+      revision < (notebook.exportedRevision ?? 0) ? notebook : { ...notebook, exportedAt, exportedRevision: revision },
+    );
+  }
+
+  // ---- 通知與關閉 ----
+
+  /**
+   * listener 收到 { type, notebookId, remote }。type 是 'library'（清單有變）或 'outdated'（較新的 App 要升級資料庫，
+   * 這個分頁不能再存檔）。notebookId 是改變的那一本，不只一本時為 null；remote 代表由其他分頁改變。
+   */
+  onChange(listener) {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  /**
+   * 較新的 App 要升級資料庫時，先呼叫 handler 並等它回傳的 Promise 結束，期間仍可寫入。之後才不能再存檔，並以 onChange 通知。
+   * handler 要把還沒送出的內容都交給 apply。
+   */
+  beforeOutdated(handler) {
+    this.#handovers.add(handler);
+    return () => this.#handovers.delete(handler);
+  }
+
+  /** 寫完已經排入的變更才關閉。 */
+  async close() {
+    this.#stopped ??= 'closed';
+    await Promise.all([this.#writes, this.#marks]);
+    this.#connection.close();
+    this.#channel?.close();
+    this.#channel = null;
+  }
+
+  async #giveWay() {
+    if (this.#stopped || this.#isYielding) return;
+    this.#isYielding = true;
+    let timer;
+    const limit = new Promise((resolve) => (timer = setTimeout(resolve, HANDOVER_MILLIS)));
+    await Promise.race([this.#handOver(), limit]);
+    clearTimeout(timer);
+    if (this.#stopped) return;
+    this.#stopped = 'outdated';
+    await this.close();
+    this.#emit({ type: 'outdated', notebookId: null, remote: true });
+  }
+
+  /** 等到沒有還沒送出，也沒有還沒寫完的內容。 */
+  async #handOver() {
+    const results = await Promise.allSettled([...this.#handovers].map(async (handler) => handler()));
+    results.forEach((it) => it.status === 'rejected' && console.error(it.reason));
+    // 寫入途中可能又交來新的。
+    for (let last = null; last !== this.#writes && !this.#stopped; ) {
+      last = this.#writes;
+      await last;
+    }
+  }
+
+  #emit(event) {
+    for (const listener of [...this.#listeners]) {
+      try {
+        listener(event);
+      } catch (error) {
+        console.error(error);
+      }
+    }
+  }
+
+  // ---- 讀寫 ----
+
+  #requireOpen() {
+    if (this.#stopped) throw new StoreError(this.#stopped);
+  }
+
+  /** 會看到呼叫之前排入的所有寫入。 */
+  async #read(names, body) {
+    this.#requireOpen();
+    const task = this.#writes.then(() => this.#connection.run(names, 'readonly', body));
+    return task;
+  }
+
+  /** 一次只執行一個寫入，重新連線時順序才不會改變。 */
+  async #queue(action) {
+    this.#requireOpen();
+    const task = this.#writes.then(action);
+    this.#writes = task.then(
+      () => {},
+      () => {},
+    );
+    return task;
+  }
+
+  #write(names, notebookId, body) {
+    return this.#queue(() => this.#commit(names, notebookId, body));
+  }
+
+  async #commit(names, notebookId, body) {
+    const value = await this.#connection.run(names, 'readwrite', body);
+    const event = { type: 'library', notebookId };
+    this.#channel?.postMessage(event);
+    this.#emit({ ...event, remote: false });
+    return value;
+  }
+
+  /** 編號在交易之前決定，重試時才認得出已經寫入過。 */
+  #create(count, names, body) {
+    return this.#queue(async () => {
+      if (this.#nextId + count > this.#endId) await this.#claimIds(count);
+      const id = this.#nextId;
+      this.#nextId += count;
+      return this.#commit(names, names.includes('notebooks') ? id : null, (table) => body(table, id));
+    });
+  }
+
+  /** 領走一段編號。先存檔才使用，所以當機、重開或同時開兩個分頁都不會重複。 */
+  async #claimIds(count) {
+    const size = Math.max(ID_BLOCK, count);
+    const first = await this.#connection.run(['meta'], 'readwrite', async (table) => {
+      const { value } = await result(table('meta').get('nextId'));
+      table('meta').put({ key: 'nextId', value: value + size });
+      return value;
+    });
+    this.#nextId = first;
+    this.#endId = first + size;
+  }
+
+  #updateNotebook(id, change) {
+    return this.#write(['notebooks', 'folders'], id, async (table) => {
+      const [notebook, folderIds] = await Promise.all([
+        result(table('notebooks').get(id)),
+        result(table('folders').getAllKeys()),
+      ]);
+      if (!notebook) throw new StoreError('missing');
+      const updated = change(notebook, new Set(folderIds));
+      table('notebooks').put(updated);
+      return updated;
+    });
+  }
+
+  #updateFolder(id, change) {
+    return this.#write(['folders'], null, async (table) => {
+      const folders = new Map((await result(table('folders').getAll())).map((it) => [it.id, it]));
+      if (!folders.has(id)) throw new StoreError('missing', '找不到資料夾');
+      const updated = change(folders.get(id), folders);
+      table('folders').put(updated);
+      return updated;
+    });
+  }
+}
+
+const newNotebook = (fields) => ({
+  revision: 0,
+  deletedAt: null,
+  readOnly: false,
+  exportedAt: null,
+  exportedRevision: null,
+  lastPageId: null,
+  ...fields,
+});

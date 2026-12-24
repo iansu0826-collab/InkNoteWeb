@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<!-- GitHub Pages 不能設定標頭，所以寫在這裡。不允許連到外部網站；引擎需要 wasm-unsafe-eval。 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="format-detection" content="telephone=no">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="InkNote">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#f7f9fd" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#101416" media="(prefers-color-scheme: dark)">
+<title>InkNote</title>
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="apple-touch-icon" sizes="180x180" href="./icons/icon-180.png">
+<link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+<link rel="stylesheet" href="./boot.css">
+<link rel="stylesheet" href="./src/ui/base.css">
+<link rel="stylesheet" href="./src/ui/library/library.css">
+<link rel="stylesheet" href="./src/ui/editor/editor.css">
+<script src="./boot.js" defer></script>
+</head>
+<body>
+<div id="app"></div>
+<!-- 主程式設定 html 的 data-ready 之後就看不到。 -->
+<div id="boot" role="status">
+  <p id="boot-title">正在開啟 InkNote…</p>
+  <div id="boot-failed" hidden>
+    <p>筆記仍存在這台裝置上。請不要刪除主畫面的 InkNote，也不要清除 Safari 的網站資料，否則筆記會消失。</p>
+    <p>請連上網路後再試一次。</p>
+    <button id="boot-retry" type="button">重新載入</button>
+    <p id="boot-detail"></p>
+  </div>
+  <noscript><p>InkNote 需要 JavaScript 才能使用。</p></noscript>
+</div>
+</body>
+</html>
