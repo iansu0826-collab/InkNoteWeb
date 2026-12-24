@@ -1,6 +1,6 @@
 import { openStore } from '../store/store.js';
 import { loadEngine } from '../engine/ink.js';
-import { PageView } from '../view/PageView.js';
+import { PageView } from '../view/NotebookView.js';
 import { createController } from './controller.js';
 import { mountLibrary } from '../ui/library/LibraryScreen.js';
 import { mountEditor } from '../ui/editor/EditorScreen.js';

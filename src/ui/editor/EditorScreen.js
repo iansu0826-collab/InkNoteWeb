@@ -370,7 +370,7 @@ export function mountEditor(host, { controller, onBack, engine }) {
 
   const guard = new PalmGuard()
   let ignoresClick = false
-  // 電腦檢查時可以用滑鼠寫字，與 view/PageView.js 相同。
+  // 電腦檢查時可以用滑鼠寫字，與 view/NotebookView.js 相同。
   const allowsMouse = new URLSearchParams(location.search).has('mouse')
   const isPen = ({ pointerType }) => pointerType === 'pen' || (allowsMouse && pointerType === 'mouse')
   const passive = { capture: true, passive: true, signal }

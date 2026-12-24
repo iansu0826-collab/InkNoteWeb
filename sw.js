@@ -4,7 +4,7 @@
 
 // 建置時換成 { version, files: { 路徑: sha256 } }。沒有建置時是 null，全部直接連網。
 const MANIFEST = {
- "version": "abb44ef5ac597802",
+ "version": "73c2d834f0ef6485",
  "files": {
   "boot.css": "fc59927a371e3024bbab4d80430f6745eaabfaf6d6c19c56dfc23b1bc500d68e",
   "boot.js": "0c77b4ab941cb7a98a56e8c962d44d68227c9026702b16dc1da406e6a4cfb1e3",
@@ -18,7 +18,7 @@ const MANIFEST = {
   "manifest.webmanifest": "da77c224dfc93c7fc9b2fe64846ff6193a416325eab40e4a1c6d28b591a1b47b",
   "src/app/controller.js": "0aba574bdf80c0e1d18f99f713cbb3e6d71de5621877bbcca403528e810c5848",
   "src/app/history.js": "bacc5e345724ffea204d98baeae212983a557ef0f5bcc65caeb7be5c2501f295",
-  "src/app/main.js": "391ec5f051524d579e7ecee4a3bfa11a8420903734a09203cedd632a110f613c",
+  "src/app/main.js": "1383663a33b1d366f069c0699c205fe15ab4c8348f4af39f5d73b93a4a0d3017",
   "src/app/save-queue.js": "e6febb586ab064ff47d0d8c7191621ba57745edd37b2665ca792b93e48d7d8a7",
   "src/app/storage.js": "6b7e8a03cd52bc38019a9516c7d681d4a773e9e294c48b5a2657cf4a6ad88b3f",
   "src/core/pens.js": "4436c193981f8ea70f51a1d0b717dfd3099e012a925ec89e136e7463b05a2e57",
@@ -51,7 +51,7 @@ const MANIFEST = {
   "src/store/store.js": "a755b74d849cc7b4c5e1a46ab8edddbcb5f08c4fb38e72b0f794c1a62157c0f3",
   "src/ui/base.css": "a3fd1e17c1cc343bbd29e881efb5317c169b2e74622acb481a0fcf0006966fcc",
   "src/ui/dialog.js": "f0a0c0db8f30216293b09d6967893472416c78e15535553e856e5c2ab88d8518",
-  "src/ui/editor/EditorScreen.js": "48a06b8defa3d8550516451e2e809f3539ccff685e07691df89f3d275eede182",
+  "src/ui/editor/EditorScreen.js": "339799dbccb16c30a4124bd2f840a9a7b1868c1b643eaeca94caf7256e6b1d73",
   "src/ui/editor/PageOverview.js": "0d0a65486947033d9e3fb7af18c842e540d1413d9318694b51d8f768df83fc27",
   "src/ui/editor/color.js": "644da4735b93a998e2ec7a971be7bc6e984adeed19bce84af85ea37c2ccb54d9",
   "src/ui/editor/editor.css": "18256c98e0bf639e5959cad904389bc1f0b8f8d36bf83d41fe08ab6208454e70",
@@ -69,7 +69,7 @@ const MANIFEST = {
   "src/ui/library/preferences.js": "8ac30177b8d40eaf7283953b02e82724a72c1fdb1c7e90e1d30c697636d13e8a",
   "src/ui/library/thumbnails.js": "d819f63e6822182bf975c3a0f975d5d60b02f75affe79ee9b3e64641a3704cfd",
   "src/vendor/ink-engine.js": "7c032749f95068ce93052d75d15a184c34740adcba40ce171348baf9af156e77",
-  "src/view/PageView.js": "4c521255254f907b33131b067c7db7a4a932be61daa5d712f9ece559146db679",
+  "src/view/NotebookView.js": "4c521255254f907b33131b067c7db7a4a932be61daa5d712f9ece559146db679",
   "src/view/geometry.js": "dd65e0adf33074b83ad50a957e002d13f9f4ba67ba5658c6fdf970cf7529df39",
   "src/view/gestures.js": "1bbaf1ce963e4d05d003009c70047fcf5dcad24cf657892d7357cb8bcc51d74d",
   "src/view/live.js": "b09bc11069871d6b764ff43ec82dcbe1d1ea4ab8ffa880ae17e9ba6d51d542b3",
