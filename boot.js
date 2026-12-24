@@ -4,10 +4,18 @@
 (() => {
   const SLOW_MILLIS = 20_000;
   const UPDATE_EVERY = 60 * 60 * 1000;
+  const FETCH_MILLIS = 10_000;
+  const RETRY_WAITS = [500, 1500]; // 第一次之後再試兩次
+  const MAX_RELOADS = 2;
+  const RELOADS_KEY = 'inknote-boot-reloads';
+  const MAIN = './src/app/main.js';
+  // 啟動時一起載入的檔案。用到才載入的 import() 不算。
+  const STATIC_IMPORTS = /^\s*(?:(?:import|export)\b[^;'"=()]*?\bfrom|import)\s*['"]([^'"]+)['"]/gm;
   const root = document.documentElement;
   const workers = navigator.serviceWorker;
   const isReady = () => root.dataset.ready !== undefined;
   let hasFailed = false;
+  let isRecovering = false;
 
   function showFailure(title, detail) {
     if (isReady() || hasFailed) return;
@@ -25,6 +33,90 @@
   /** 期限內沒有結果時回傳 fallback。 */
   const within = (promise, millis, fallback) =>
     Promise.race([promise, new Promise((resolve) => setTimeout(resolve, millis, fallback))]);
+
+  const base = new URL('.', document.baseURI).href; // 網址可能帶有 ?mouse 或 index.html
+  const pathOf = (url) => (url.startsWith(base) ? url.slice(base.length) : url);
+
+  /** 下載一個檔案，失敗時重試。重試時不用瀏覽器暫存的內容，它可能就是壞的那一份。 */
+  async function fetchText(url) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const response = await fetch(url, { cache: attempt ? 'reload' : 'default', signal: AbortSignal.timeout(FETCH_MILLIS) });
+        if (response.ok) return await response.text();
+        throw new Error(String(response.status));
+      } catch (error) {
+        if (attempt >= RETRY_WAITS.length) throw new Error(/^\d+$/.test(error.message) ? error.message : '連不到');
+        await new Promise((resolve) => setTimeout(resolve, RETRY_WAITS[attempt]));
+      }
+    }
+  }
+
+  /** 逐層下載啟動需要的檔案。回傳拿不到的檔案，例如「src/app/main.js（404）」。 */
+  async function findMissing(urls) {
+    const seen = new Set(urls);
+    for (let level = [...urls]; level.length;) {
+      const missing = [];
+      const next = [];
+      await Promise.all(level.map(async (url) => {
+        try {
+          const text = await fetchText(url);
+          if (!new URL(url).pathname.endsWith('.js')) return;
+          for (const [, target] of text.matchAll(STATIC_IMPORTS)) {
+            const found = new URL(target, url).href;
+            if (!seen.has(found)) next.push(found);
+            seen.add(found);
+          }
+        } catch (error) {
+          missing.push(`${pathOf(url)}（${error.message}）`);
+        }
+      }));
+      if (missing.length) return missing;
+      level = next;
+    }
+    return [];
+  }
+
+  /** 瀏覽器記錄中載入失敗的檔案。擴充功能可能只擋程式、不擋 fetch，這時只有這裡看得到。 */
+  const blockedFiles = () => performance.getEntriesByType('resource')
+    .filter((entry) => entry.name.startsWith(base) && /\.(js|css)$/.test(new URL(entry.name).pathname)
+      && (entry.responseStatus === 0 || entry.responseStatus >= 400))
+    .map((entry) => pathOf(entry.name));
+
+  // 記在這個分頁，重新載入後才知道已經試過幾次。不能使用時當成已經試完，避免一直重新載入。
+  function countReload() {
+    try {
+      const count = Number(sessionStorage.getItem(RELOADS_KEY)) || 0;
+      if (count >= MAX_RELOADS) return false;
+      sessionStorage.setItem(RELOADS_KEY, String(count + 1));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function forgetReloads() {
+    try {
+      sessionStorage.removeItem(RELOADS_KEY);
+    } catch { /* 不能使用時本來就沒有紀錄 */ }
+  }
+
+  /**
+   * 有檔案沒載入時補下載，拿齊後重新載入：同一頁再 import 一次，Safari 可能沿用上次的失敗。
+   * 回傳 null 代表正在重新載入，否則是沒載入的檔案，不知道是哪個時是空的陣列。
+   */
+  async function recover(urls) {
+    const blocked = blockedFiles();
+    isRecovering = true;
+    document.getElementById('boot-title').textContent = '有檔案沒有載入，正在重試…';
+    try {
+      const missing = await findMissing(urls);
+      if (missing.length) return missing;
+      if (!countReload()) return blocked;
+      location.reload();
+      return null;
+    } finally {
+      isRecovering = false;
+    }
+  }
 
   // 使用中的版本若在別處被換掉，這一頁要等到 apply() 才重新載入，不打斷書寫。
   let isOutdated = false;
@@ -72,6 +164,7 @@
 
   async function start() {
     document.getElementById('boot-retry').addEventListener('click', async () => {
+      forgetReloads();
       if (!(await apply().catch(() => false))) location.reload();
     });
     if (workers) {
@@ -85,14 +178,28 @@
       // 還沒載入主程式，這時換版本最安全。
       if (await within(apply().catch(() => false), 9000, false)) return;
     }
-    setTimeout(() => showFailure('InkNote 開啟得比平常久', '主程式還沒有回應。'), SLOW_MILLIS);
+    // 重試中有自己的期限，結束時會說明是哪個檔案，所以重新計時。
+    const watchSlow = () => setTimeout(() => {
+      if (isRecovering) watchSlow();
+      else showFailure('InkNote 開啟得比平常久', '主程式還沒有回應。');
+    }, SLOW_MILLIS);
+    watchSlow();
     // 主程式壞掉時也要能收到修好的版本，所以不等它。
     if (workers) watchUpdates().catch((error) => console.warn('無法準備離線使用', error));
+    // 連不到時沒有 sheet；伺服器回傳 404 時 Edge 給的是空的 sheet。
+    const styles = [...document.querySelectorAll('link[rel="stylesheet"]')].filter((link) => !link.sheet?.cssRules.length).map((link) => link.href);
+    // 樣式補不回來時仍然啟動，畫面不整齊也比打不開好。
+    if (styles.length && !(await recover(styles))) return;
     try {
       await import('./src/app/main.js');
     } catch (error) {
-      fail(error);
+      const missing = await recover([new URL(MAIN, base).href]);
+      if (!missing) return;
+      if (missing.length) showFailure('InkNote 無法啟動', `沒有載入：${missing.slice(0, 3).join('、')}${missing.length > 3 ? ` 等 ${missing.length} 個檔案` : ''}`);
+      else fail(error);
+      return;
     }
+    if (!styles.length) forgetReloads();
   }
 
   start();

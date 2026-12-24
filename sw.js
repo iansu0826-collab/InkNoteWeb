@@ -4,10 +4,10 @@
 
 // 建置時換成 { version, files: { 路徑: sha256 } }。沒有建置時是 null，全部直接連網。
 const MANIFEST = {
- "version": "d367499d5f6ec09d",
+ "version": "abb44ef5ac597802",
  "files": {
   "boot.css": "fc59927a371e3024bbab4d80430f6745eaabfaf6d6c19c56dfc23b1bc500d68e",
-  "boot.js": "df845399b38442cc5de558d79c7a088be6302e34bb2975d68c354ee19581290b",
+  "boot.js": "0c77b4ab941cb7a98a56e8c962d44d68227c9026702b16dc1da406e6a4cfb1e3",
   "icons/icon-180.png": "f9f7c33e266352f2313e7f98ecd0ce7a15e36e6cbb3466a428f3109d1008df58",
   "icons/icon-192.png": "1142e1dda8b120f5705a3fa28ecfc1d048ae0bcbf2528f7e4f9c153676f6e024",
   "icons/icon-512.png": "65bb0555515576407e96bb7b664bbbc665a5d05a43fc9452c1e54f007bfb7233",
