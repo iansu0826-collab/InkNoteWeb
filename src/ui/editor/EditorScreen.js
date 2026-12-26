@@ -1,5 +1,6 @@
 /** 編輯畫面：工具列、選取的操作列、電路符號建議、頁面預覽、存檔狀態與匯出。內容與存檔都由 controller 負責。 */
 import { cssColor } from '../../core/pens.js'
+import { isStandalone } from '../../app/storage.js'
 import { loadEngine } from '../../engine/ink.js'
 import { hideToast, openDialog, openMenu, toast } from '../dialog.js'
 import { h } from '../library/dom.js'
@@ -202,7 +203,8 @@ export function mountEditor(host, { controller, onBack, engine }) {
   }
 
   async function showInputReport() {
-    const report = inputReport(controller.inputStats(), `${navigator.userAgent}　${screen.width}×${screen.height}　${devicePixelRatio}x`)
+    const source = `版本 ${document.documentElement.dataset.version}　${isStandalone() ? '從主畫面打開' : '從瀏覽器打開'}`
+    const report = inputReport(controller.inputStats(), `${source}\n${navigator.userAgent}　${screen.width}×${screen.height}　${devicePixelRatio}x`)
     const answer = await openDialog({
       title: '書寫診斷',
       body: h('div', {},

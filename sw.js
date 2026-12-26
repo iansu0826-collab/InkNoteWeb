@@ -4,7 +4,7 @@
 
 // 建置時換成 { version, files: { 路徑: sha256 } }。沒有建置時是 null，全部直接連網。
 const MANIFEST = {
- "version": "e1bc7d304158f846",
+ "version": "dfae0aaf0ba6233b",
  "files": {
   "boot.css": "fc59927a371e3024bbab4d80430f6745eaabfaf6d6c19c56dfc23b1bc500d68e",
   "boot.js": "0c77b4ab941cb7a98a56e8c962d44d68227c9026702b16dc1da406e6a4cfb1e3",
@@ -13,7 +13,7 @@ const MANIFEST = {
   "icons/icon-512.png": "65bb0555515576407e96bb7b664bbbc665a5d05a43fc9452c1e54f007bfb7233",
   "icons/maskable-192.png": "51a40a14cb43fce8f763fd7dad4b54b1a3d7e4b25fbfc431e61d6243571124d6",
   "icons/maskable-512.png": "ffa3095a2165cc74733e0adc0a4210ed82ddabb287bd8da4f5677ec329e894d3",
-  "index.html": "1b21b4e6e95cb43c4c2bf11e2d8ab658ef28a04bf8881f76e8a7aa231d8d413d",
+  "index.html": "4bf2beb4f2584e4bdb89f012f5b8ed6f6b5b35611283e90c4bcbbbb59cc30713",
   "licenses.txt": "82daa85b882bccdf3c91040063079618dba0029c703f9dc5933d810aafcd5830",
   "manifest.webmanifest": "da77c224dfc93c7fc9b2fe64846ff6193a416325eab40e4a1c6d28b591a1b47b",
   "src/app/controller.js": "054eebd7433b49dfd0af65eb99f926a2ba1ced83623ebcb27884ba832053dec4",
@@ -21,7 +21,7 @@ const MANIFEST = {
   "src/app/main.js": "b78bb2562ac930dd3e921c91e8eb19fe067c49c16121fadc0704d873d8ede5b7",
   "src/app/notebook-lock.js": "60b27f2a255af75cf2ed858db81a845918bf74bf349bea20702c54a15de63770",
   "src/app/save-queue.js": "e6febb586ab064ff47d0d8c7191621ba57745edd37b2665ca792b93e48d7d8a7",
-  "src/app/storage.js": "6b7e8a03cd52bc38019a9516c7d681d4a773e9e294c48b5a2657cf4a6ad88b3f",
+  "src/app/storage.js": "f93a39d4c6ce4452711cb6e8e0a14c1accab27e4211b66065839440ad14d9df4",
   "src/core/pens.js": "4436c193981f8ea70f51a1d0b717dfd3099e012a925ec89e136e7463b05a2e57",
   "src/core/units.js": "ec4027e90b887c95073b25385d2690e759546f46689c198e747e50ee0c7b2fca",
   "src/edit/eraser.js": "41255805ece3f7aea6135213392594beb3bbc4e43f617f24688e8c348025f6ba",
@@ -52,7 +52,7 @@ const MANIFEST = {
   "src/store/store.js": "6a486e6c5b65d0e3b159d2dfbbf92c218586ed9281e906a4b1580ceb309b5cd2",
   "src/ui/base.css": "a3fd1e17c1cc343bbd29e881efb5317c169b2e74622acb481a0fcf0006966fcc",
   "src/ui/dialog.js": "f0a0c0db8f30216293b09d6967893472416c78e15535553e856e5c2ab88d8518",
-  "src/ui/editor/EditorScreen.js": "14e7d2da20cb28a8d33a22d5f3d2c3f89c49c8da169bcf404bc78567ce4af74f",
+  "src/ui/editor/EditorScreen.js": "74ef97c058d90e3c471007bea57db85af15cee1188f4d1db9e6bc7588ec5c463",
   "src/ui/editor/PageOverview.js": "0d0a65486947033d9e3fb7af18c842e540d1413d9318694b51d8f768df83fc27",
   "src/ui/editor/color.js": "644da4735b93a998e2ec7a971be7bc6e984adeed19bce84af85ea37c2ccb54d9",
   "src/ui/editor/editor.css": "18256c98e0bf639e5959cad904389bc1f0b8f8d36bf83d41fe08ab6208454e70",

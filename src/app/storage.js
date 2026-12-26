@@ -9,6 +9,9 @@ const attempt = async (action) => {
   }
 };
 
+/** 是否從主畫面打開。 */
+export const isStandalone = () => navigator.standalone === true || globalThis.matchMedia?.('(display-mode: standalone)').matches === true;
+
 /** 查不到的項目為 null。standalone 代表從主畫面打開。 */
 export async function storageStatus() {
   const [persisted, estimate] = await Promise.all([
@@ -19,7 +22,7 @@ export async function storageStatus() {
     persisted,
     usage: estimate?.usage ?? null,
     quota: estimate?.quota ?? null,
-    standalone: navigator.standalone === true || globalThis.matchMedia?.('(display-mode: standalone)').matches === true,
+    standalone: isStandalone(),
   };
 }
 
