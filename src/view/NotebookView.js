@@ -43,6 +43,8 @@ const MAX_PREVIEW_PIXELS = 4_000_000;
 const RETRY_MILLIS = 1000;
 /** 診斷保留最近幾筆。 */
 const MAX_STATS = 20;
+/** 重複的點只往回找這麼多點，至少要涵蓋一次重送的整批。 */
+const REPEAT_WINDOW = 64;
 
 /** 螢幕上 1 毫米等於幾個 CSS 像素。iPad 是每英寸 132，iPad mini 是 163。 */
 const defaultPixelsPerMm = () => (Math.min(screen.width, screen.height) === 744 ? 163 : 132) / 25.4;
@@ -313,9 +315,9 @@ export class PageView {
   /** 最近幾筆的輸入狀況，由舊到新，用來診斷。沒有座標。 */
   inputStats() {
     const per = (value, count) => (count ? Math.round((value / count) * 100) / 100 : 0);
-    return this.#stats.map(({ clock, points, events, coalesced, predicted, hadTouch }) => ({
+    return this.#stats.map(({ clock, points, events, coalesced, predicted, repeated, hadTouch }) => ({
       points, millis: Math.round(clock.elapsed), pointsPerSecond: Math.round(per(points * 1000, clock.elapsed)), events,
-      coalescedPerEvent: per(coalesced, events), predictedPerEvent: per(predicted, events), fixedTimes: clock.fixes, hadTouch,
+      coalescedPerEvent: per(coalesced, events), predictedPerEvent: per(predicted, events), fixedTimes: clock.fixes, repeated, hadTouch,
     }));
   }
 
@@ -491,12 +493,14 @@ export class PageView {
     if (pen.kind === 'none') return;
     // Safari 的密集輸入點編號有誤，所以只看外層事件的編號。
     const list = e.getCoalescedEvents?.() ?? [];
-    const events = list.length ? list : [e];
+    const all = list.length ? list : [e], events = this.#withoutRepeats(pen, all);
     if (pen.kind === 'write') {
       const predicted = e.getPredictedEvents?.() ?? [];
       pen.stats.events++;
-      pen.stats.coalesced += events.length;
+      pen.stats.coalesced += all.length;
       pen.stats.predicted += predicted.length;
+      pen.stats.repeated += all.length - events.length;
+      if (!events.length) return;
       this.#extend(events.map(this.#sample), predicted.map(this.#sample));
       return;
     }
@@ -508,6 +512,18 @@ export class PageView {
     }
     if (pen.kind === 'lasso') this.#live.drawLasso(pen.path, pen.bounds);
     this.#schedule();
+  }
+
+  /** iPadOS 26.5 的 Safari 疑似會把同一批點再送一次。時間與位置都相同才略過，時間停住但仍在移動的要保留。 */
+  #withoutRepeats(pen, events) {
+    const seen = pen.seen ??= [];
+    const fresh = events.filter((e) => {
+      if (seen.some((s) => s.t === e.timeStamp && s.x === e.clientX && s.y === e.clientY)) return false;
+      seen.push({ t: e.timeStamp, x: e.clientX, y: e.clientY });
+      return true;
+    });
+    seen.splice(0, seen.length - REPEAT_WINDOW);
+    return fresh;
   }
 
   /** 被系統中斷時，已經寫的部分仍要交出。 */
@@ -557,7 +573,7 @@ export class PageView {
       // 一個依照輸入點的時間，一個依照實際收到的時間，兩個都停住才算。
       hold: new HoldDetector(p.x / perMm, p.y / perMm, down.t, this.#holdTravel),
       received: new HoldDetector(p.x / perMm, p.y / perMm, now, this.#holdTravel),
-      stats: { clock, points: 1, events: 0, coalesced: 0, predicted: 0, hadTouch: this.#gestures.fingerCount > 0 },
+      stats: { clock, points: 1, events: 0, coalesced: 0, predicted: 0, repeated: 0, hadTouch: this.#gestures.fingerCount > 0 },
     });
     this.#stats = [...this.#stats, this.#pen.stats].slice(-MAX_STATS);
     this.#view.isLocked = true;

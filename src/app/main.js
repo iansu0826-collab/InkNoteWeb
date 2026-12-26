@@ -1,7 +1,8 @@
-import { openStore } from '../store/store.js';
+import { StoreError, openStore } from '../store/store.js';
 import { loadEngine } from '../engine/ink.js';
 import { PageView } from '../view/NotebookView.js';
 import { createController } from './controller.js';
+import { NotebookLocks } from './notebook-lock.js';
 import { mountLibrary } from '../ui/library/LibraryScreen.js';
 import { mountEditor } from '../ui/editor/EditorScreen.js';
 import { readArchive, writeArchive } from '../format/archive.js';
@@ -12,20 +13,31 @@ import { openDialog, toast } from '../ui/dialog.js';
 const host = document.getElementById('app');
 let screen = null;
 let isSwitching = false;
+const locks = new NotebookLocks();
+/** 放棄後仍有一次寫入沒有結束的筆記。這時重新打開的話，那次寫入可能蓋掉新的內容。 */
+const stuck = new Set();
 
-/**
- * 同一本筆記只讓一個分頁打開，否則兩邊的頁面與復原順序會互相打亂。回傳釋放的函式，已在別處打開時為 null。
- * 分頁關閉或當掉時，瀏覽器會自動釋放。
- */
-function claimNotebook(id) {
-  return new Promise((resolve, reject) => {
-    navigator.locks
-      .request(`inknote:${id}`, { ifAvailable: true }, (lock) => {
-        if (!lock) return resolve(null);
-        return new Promise((release) => resolve(release));
-      })
-      .catch(reject);
-  });
+const paragraph = (textContent) => Object.assign(document.createElement('p'), { textContent });
+
+/** 取得這本筆記。已在別的畫面打開時，問過使用者才接手；沒有取得時為 null。 */
+async function claimNotebook(store, id, handlers) {
+  const lock = await locks.claim(id, handlers);
+  if (lock) return lock;
+  if (await openDialog({
+    title: '這本筆記還在另一個畫面打開',
+    body: paragraph('可能是另一個分頁，或留在背景的 InkNote。在這裡打開的話，那邊會先存檔，再關閉這本筆記。'),
+    actions: [{ label: '取消' }, { label: '在這裡打開', kind: 'primary', value: 'ask' }],
+  }) !== 'ask') return null;
+  const released = await locks.ask(id, handlers);
+  if (released) return released;
+  if (await openDialog({
+    title: '另一個畫面沒有放開',
+    body: paragraph('它可能停在背景，或還有內容存不進去。已經存好的內容不受影響，但那邊還沒存好的會消失，無法救回。'),
+    actions: [{ label: '仍要在這裡打開', kind: 'danger', value: 'take' }, { label: '取消', kind: 'primary' }],
+  }) !== 'take') return null;
+  // 先換擁有者再接手，中途失敗時對方不受影響。
+  await store.takeOver(id);
+  return locks.take(id, handlers);
 }
 
 /** 是否放棄還沒存好的內容。 */
@@ -90,16 +102,21 @@ async function start() {
   });
 
   const showEditor = (notebookId) => show(async () => {
-    const release = await claimNotebook(notebookId);
-    if (!release) {
-      toast('這本筆記已在另一個分頁打開');
+    if (stuck.has(notebookId)) {
+      toast('這本筆記還有一次存檔沒有結束，重新開啟 App 之後才能再打開');
       return null;
     }
+    // 畫面準備好之後才設定。在那之前收到請求時不理會，對方會再問使用者。
+    let onAsked = () => {}, onTaken = () => {};
+    const lock = await claimNotebook(store, notebookId, { onAsked: () => onAsked(), onTaken: () => onTaken() });
+    if (!lock) return null;
     const controller = createController({ store, engine, notebookId, createView: (viewHost, ...rest) => new PageView(viewHost, ...rest) });
     try {
       await controller.open();
+      if (lock.isTaken) throw new StoreError('taken');
     } catch (error) {
-      release();
+      await controller.discard().catch(console.error);
+      lock.release();
       throw error;
     }
     screen?.destroy();
@@ -113,20 +130,21 @@ async function start() {
         isLeaving = true;
         try {
           await controller.close();
-          release();
+          lock.release();
         } catch (error) {
           // 還沒存好，內容只在記憶體裡。空間不足時要能回清單騰出空間，所以不可完全擋住。
           console.error(error);
-          if (!(await confirmDiscard(error))) {
+          if (!lock.isTaken && !(await confirmDiscard(error)) && !lock.isTaken) {
             isLeaving = false;
             return;
           }
           try {
             await controller.discard();
-            release();
-          } catch (stuck) {
+            lock.release();
+          } catch (unfinished) {
             // 不釋放：這時重新打開的話，還沒結束的那次寫入可能蓋掉新的內容。
-            console.error(stuck);
+            console.error(unfinished);
+            stuck.add(notebookId);
             toast('這本筆記還有一次存檔沒有結束，重新開啟 App 之後才能再打開');
           }
         }
@@ -136,6 +154,29 @@ async function start() {
       },
     });
     controller.attachView(editor.viewHost);
+    onAsked = async () => {
+      if (isLeaving) return;
+      isLeaving = true;
+      try {
+        await controller.close();
+      } catch (error) {
+        // 存不進去時不放開，內容才不會消失。對方會問使用者要不要強制接手。
+        console.error(error);
+        isLeaving = false;
+        if (lock.isTaken) onTaken();
+        return;
+      }
+      lock.release();
+      await showLibrary();
+      toast('這本筆記已改在另一個畫面打開');
+    };
+    onTaken = async () => {
+      if (isLeaving) return;
+      isLeaving = true;
+      await controller.discard().catch((error) => { console.error(error); stuck.add(notebookId); });
+      await showLibrary();
+      toast('這本筆記已改在另一個畫面打開');
+    };
     return editor;
   });
 

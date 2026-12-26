@@ -316,7 +316,7 @@ export function mountEditor(host, { controller, onBack, engine }) {
     // 自動重試途中沒有原因，保留上一次的。
     else if (saveError || !errorText.textContent) {
       // 這幾種再試也不會成功，不可讓使用者一直等。
-      const isStuck = ['outdated', 'missing', 'readonly', 'invalid'].includes(saveError?.code)
+      const isStuck = ['outdated', 'taken', 'missing', 'readonly', 'invalid'].includes(saveError?.code)
       setText(errorText, `筆記還沒存好，請不要關閉或離開。${isStuck ? '' : '系統會自動再試。'}${saveError?.message ?? ''}`)
     }
     if (kind === 'none' && saveState !== 'saved') later('save', () => renderSave(controller.state), SLOW_SAVE_MILLIS)

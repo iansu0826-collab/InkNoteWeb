@@ -118,6 +118,12 @@ class Store {
     }));
   }
 
+  /** 換成新的擁有者。之後只有重新讀取筆記的畫面能寫入，舊的畫面就算在背景凍結很久才醒來也寫不進去。 */
+  takeOver(id) {
+    const owner = crypto.randomUUID();
+    return this.#updateNotebook(id, (notebook) => ({ ...notebook, owner }));
+  }
+
   moveNotebook(id, folderId) {
     return this.#updateNotebook(id, (notebook, folders) => {
       if (folderId !== null && !folders.has(folderId)) throw new StoreError('missing', '找不到資料夾');
@@ -240,8 +246,8 @@ class Store {
     return first;
   }
 
-  /** 全部成功或完全不變。依呼叫順序寫入。 */
-  async apply(notebookId, changes) {
+  /** 全部成功或完全不變。依呼叫順序寫入。owner 是打開時讀到的 notebook.owner，已經換人時不寫入。 */
+  async apply(notebookId, changes, owner) {
     const time = this.#now();
     const prepared = prepareChanges(changes, time);
     const maxId = prepared.reduce(
@@ -260,6 +266,7 @@ class Store {
       const tokens = recent?.value ?? [];
       // 上一次其實已經寫入。再套用一次的話，「移到某頁後面，再刪除那一頁」之類的順序會不同。
       if (tokens.includes(token)) return notebook;
+      if (notebook.owner !== owner) throw new StoreError('taken');
       if (notebook.readOnly) throw new StoreError('readonly');
       const known = new Set(pages.map((page) => page.id));
       const foreign = [...new Set(prepared.map((it) => it.pageId))].filter((id) => !known.has(id));

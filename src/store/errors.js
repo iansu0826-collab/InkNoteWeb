@@ -4,6 +4,7 @@ const MESSAGES = {
   outdated: 'App 已在其他分頁更新，請重新開啟',
   blocked: '請先關閉其他開著 InkNote 的分頁',
   unavailable: '這個瀏覽器無法儲存筆記',
+  taken: '這本筆記已改在另一個畫面打開',
   readonly: '這本筆記只能檢視',
   missing: '找不到這個項目，可能已在其他分頁刪除',
   invalid: '內容不正確，沒有存檔',

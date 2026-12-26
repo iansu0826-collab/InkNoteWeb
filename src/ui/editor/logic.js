@@ -143,7 +143,7 @@ export function deleteMessage(pageCount, strokeCount) {
 /** 試寫的人複製後傳回來的文字。只有數字，沒有筆記內容。 */
 export function inputReport(stats, environment) {
   const lines = stats.map((s, i) =>
-    `${i + 1}. ${s.hadTouch ? '手靠著' : '懸空'}　${s.pointsPerSecond} 點/秒　${s.points} 點　${s.millis} 毫秒　密集 ${s.coalescedPerEvent}　預測 ${s.predictedPerEvent}　修正時間 ${s.fixedTimes} 次`)
+    `${i + 1}. ${s.hadTouch ? '手靠著' : '懸空'}　${s.pointsPerSecond} 點/秒　${s.points} 點　${s.millis} 毫秒　密集 ${s.coalescedPerEvent}　預測 ${s.predictedPerEvent}　修正時間 ${s.fixedTimes} 次　重複 ${s.repeated} 點`)
   return [`InkNote 書寫診斷`, environment, ...(lines.length ? lines : ['還沒有寫過字'])].join('\n')
 }
 

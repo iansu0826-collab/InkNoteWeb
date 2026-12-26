@@ -26,7 +26,7 @@ const LOAD_RETRY_MILLIS = [500, 1000, 2000, 5000, 10_000];
 const MAX_TRAVEL_AFTER_HOLD_MM = 2;
 const DEFAULT_ERASER_MM = 2;
 /** 再試也不會成功的存檔錯誤（StoreError.code）。空間不足不在其中，使用者清出空間後就會成功。 */
-const PERMANENT_ERRORS = new Set(['outdated', 'missing', 'readonly', 'invalid']);
+const PERMANENT_ERRORS = new Set(['outdated', 'taken', 'missing', 'readonly', 'invalid']);
 /** 確定什麼都沒有寫入的錯誤。其他的可能已經寫入，只是沒有收到結果。 */
 const DEFINITE_ERRORS = new Set([...PERMANENT_ERRORS, 'quota']);
 /** 事先領好的編號數量。領不到時還有剩下的可用，剛寫好的一筆才不會沒有編號。 */
@@ -198,6 +198,8 @@ class Controller extends EventTarget {
   #idTimer = null;
   #unsubscribe = () => {};
   #isClosed = false;
+  /** 打開時這本筆記的擁有者，被別的畫面接手後就不同。 */
+  #owner;
   #markTimer = null;
   #loadTimers = new Set();
   #listeners = new AbortController();
@@ -228,7 +230,7 @@ class Controller extends EventTarget {
     this.#recognize = recognize;
     this.#timeouts = timeouts;
     this.#queue = new SaveQueue({
-      write: (changes) => store.apply(notebookId, this.#withOrder(changes)),
+      write: (changes) => store.apply(notebookId, this.#withOrder(changes), this.#owner),
       onSaved: (notebook) => { if (notebook) this.#patch({ notebook }); },
       onState: () => this.#patchSaving(),
       canRecover: (error) => !PERMANENT_ERRORS.has(error.code),
@@ -299,6 +301,7 @@ class Controller extends EventTarget {
       this.#store.notebook(this.#notebookId), this.#store.pages(this.#notebookId),
     ]);
     if (!notebook) throw new Error('找不到這本筆記');
+    this.#owner = notebook.owner;
     const current = pages.find((p) => p.id === notebook.lastPageId) ?? pages[0];
     const stopChanges = this.#store.onChange(({ type }) => {
       if (type !== 'outdated') return;
