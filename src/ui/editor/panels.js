@@ -1,16 +1,16 @@
-/** 工具列與操作列打開的面板：快捷筆、橡皮擦、選取筆跡的樣式。 */
+/** 工具列與操作列打開的面板：筆、橡皮擦、常用色與常用粗細、選取筆跡的樣式。 */
 import { brushSettings, CURRENT_PEN, cssColor, LINES, penFor, settingsFor } from '../../core/pens.js'
 import { h } from '../library/dom.js'
 import { argbOf, discPosition, hexOf, MAX_LIGHTNESS, pickAt, pickedOf } from './color.js'
 import { svg } from './icons.js'
 import {
-  COMMON_COLORS, COMMON_WIDTHS_MM, ERASER_RANGE_MM, formatMm, formatPressure, HIGHLIGHTER_COLORS, HIGHLIGHTER_WIDTH_RANGE_MM,
+  COLOR_COUNT_RANGE, COMMON_COLORS, COMMON_WIDTHS_MM, ERASER_RANGE_MM, formatMm, formatPressure, HIGHLIGHTER_COLORS, HIGHLIGHTER_WIDTH_RANGE_MM,
   HIGHLIGHTER_WIDTHS_MM, micrometers, opacityOf, OPACITY_RANGE, PRESSURE_RANGE, previewScale, snapEraser, snapHighlighterWidth,
-  snapOpacity, snapPressure, snapWidth, WIDTH_RANGE_MM, withOpacity,
+  snapOpacity, snapPressure, snapWidth, WIDTH_COUNT_RANGE, WIDTH_RANGE_MM, withOpacity,
 } from './prefs.js'
 
 /** 瀏覽器不提供實際尺寸，以 iPad 的 132 ppi 估計。iPad mini 上會小約兩成。 */
-const PIXELS_PER_MM = 132 / 25.4
+export const PIXELS_PER_MM = 132 / 25.4
 const PREVIEW_WIDTH = 240
 const PREVIEW_STEPS = 48
 
@@ -193,7 +193,7 @@ function linePreview(height = 36) {
   }
 }
 
-/** 調整一支快捷筆，改了立刻生效。onChange 收到要改的項目。 */
+/** 調整筆，改了立刻生效。onChange 收到要改的項目。 */
 export function penPanel(pen, onChange, onDropper) {
   let current = pen
   const change = (part) => {
@@ -229,6 +229,79 @@ export function penPanel(pen, onChange, onDropper) {
   return h('div', { class: 'panel-content' },
     preview.node, widthLabel, width, widths.node, pressureLabel, pressure, heading('線型'), lines.node, heading('顏色'), colors.node, ...picker.nodes,
     h('button', { type: 'button', class: 'button', text: '從筆記取色', on: { click: onDropper } }))
+}
+
+/** 調整工具列的一個顏色。螢光筆的顏色包含不透明度，換顏色時不變。 */
+export function colorSlotPanel(style, isHighlighter, onChange, onDropper) {
+  let current = style.color
+  const opaque = (color) => color | (0xff << 24)
+  const change = (color) => {
+    current = color
+    update()
+    onChange({ color })
+  }
+  const pick = (color) => change(isHighlighter ? withOpacity(color, opacityOf(current)) : color)
+  const preview = linePreview(isHighlighter ? 60 : undefined)
+  const opacityLabel = heading('')
+  const opacity = slider('不透明度', OPACITY_RANGE, 5, (percent) => change(withOpacity(current, snapOpacity(percent))))
+  const colors = swatches(isHighlighter ? HIGHLIGHTER_COLORS.map(opaque) : COMMON_COLORS, pick)
+  const picker = colorPicker(pick)
+  function update() {
+    preview.update({ ...style, color: current }, 0)
+    opacityLabel.textContent = `不透明度 ${opacityOf(current)}%`
+    opacity.value = opacityOf(current)
+    colors.update(opaque(current))
+    picker.update(opaque(current))
+  }
+  update()
+  return h('div', { class: 'panel-content' },
+    preview.node, ...(isHighlighter ? [opacityLabel, opacity] : []), heading('顏色'), colors.node, ...picker.nodes,
+    h('button', { type: 'button', class: 'button', text: '從筆記取色', on: { click: onDropper } }))
+}
+
+/** 調整工具列的一個粗細。 */
+export function widthSlotPanel(style, isHighlighter, onChange) {
+  const [range, step, snapTo, common] = isHighlighter
+    ? [HIGHLIGHTER_WIDTH_RANGE_MM, 0.5, snapHighlighterWidth, HIGHLIGHTER_WIDTHS_MM] : [WIDTH_RANGE_MM, 0.05, snapWidth, COMMON_WIDTHS_MM]
+  const change = (mm) => {
+    show(micrometers(mm))
+    onChange({ widthMicrometers: micrometers(mm) })
+  }
+  const preview = linePreview(isHighlighter ? 60 : undefined)
+  const label = heading('')
+  const width = slider('粗細', range, step, (mm) => change(snapTo(mm)))
+  const widths = widthChips(change, common)
+  function show(widthMicrometers) {
+    preview.update({ ...style, widthMicrometers }, 0)
+    label.textContent = `粗細 ${formatMm(widthMicrometers / 1000)} 毫米`
+    width.value = widthMicrometers / 1000
+    widths.update(widthMicrometers)
+  }
+  show(style.widthMicrometers)
+  return h('div', { class: 'panel-content' }, preview.node, label, width, widths.node)
+}
+
+/** 工具列顯示幾格。改了立刻生效。 */
+export function toolbarSettings(prefs, onChange) {
+  const row = (label, key, [min, max]) => {
+    let count = prefs[key]
+    const shown = h('output', { text: String(count) })
+    const step = (symbol, name, by) => h('button', { type: 'button', class: 'button', 'aria-label': `${name}${label}`, text: symbol, on: { click: () => set(count + by) } })
+    const less = step('−', '減少', -1), more = step('+', '增加', 1)
+    function set(next) {
+      count = next
+      shown.textContent = String(count)
+      less.disabled = count <= min
+      more.disabled = count >= max
+    }
+    for (const button of [less, more]) button.addEventListener('click', () => onChange({ [key]: count }))
+    set(count)
+    return h('div', { class: 'count-row', role: 'group', 'aria-label': label }, h('span', { text: label }), less, shown, more)
+  }
+  return h('div', { class: 'text-dialog' },
+    row('常用色', 'colorCount', COLOR_COUNT_RANGE), row('螢光筆常用色', 'highlighterColorCount', COLOR_COUNT_RANGE),
+    row('常用粗細', 'widthCount', WIDTH_COUNT_RANGE),
+    h('p', { text: '減少時只會隱藏，加回來仍是原本的設定。放不下時，工具列可以左右滑動。' }))
 }
 
 /** 調整螢光筆。顏色包含不透明度，換顏色時不透明度不變。 */
@@ -297,7 +370,7 @@ export function eraserPanel({ eraserMode, eraserMm }, onChange) {
     size)
 }
 
-/** 選取的筆跡的顏色與粗細。不一致時 style 的項目是 null。penColors 是快捷筆的顏色。選取的全部是螢光筆時，只換成螢光筆的顏色與粗細。 */
+/** 選取的筆跡的顏色與粗細。不一致時 style 的項目是 null。penColors 是工具列的常用色。選取的全部是螢光筆時，只換成螢光筆的顏色與粗細。 */
 export function stylePanel(style, penColors, onChange, isHighlighter = false) {
   let current = style
   const change = (part) => {

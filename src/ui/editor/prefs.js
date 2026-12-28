@@ -1,14 +1,17 @@
 /**
- * 快捷筆與橡皮擦的偏好。不碰 DOM，內容不可變，改了就換成新物件。
+ * 筆、螢光筆、橡皮擦與工具列的偏好。不碰 DOM，內容不可變，改了就換成新物件。
  *
- * Prefs { pens: Style[3], active, highlighter: Style, eraserMode: 'stroke'|'partial', eraserMm, shapes, circuits }
- * 快捷筆以位置辨認：調整途中可以與別格相同，不可合併。
+ * Prefs { pen: Style, highlighter: Style, colors: number[12], widths: number[5]（0.001 毫米）, highlighterColors: number[12],
+ *   highlighterWidths: number[3], colorCount, widthCount, highlighterColorCount, eraserMode: 'stroke'|'partial', eraserMm, shapes, circuits }
+ * 工具列只顯示前幾格，其餘的保留，加回來時仍是原本的設定。格子以位置辨認：調整途中可以與別格相同，不可合併。
  */
 import { DEFAULT_STYLE, LINES } from '../../core/pens.js'
 
 const KEY = 'inknote.editor'
 
-export const PEN_COUNT = 3
+export const COLOR_COUNT_RANGE = [1, 12]
+export const WIDTH_COUNT_RANGE = [1, 5]
+const DEFAULT_COUNT = 3
 export const WIDTH_RANGE_MM = [0.1, 3]
 export const PRESSURE_RANGE = [0, 50]
 export const ERASER_RANGE_MM = [1, 20]
@@ -21,19 +24,30 @@ export const COMMON_COLORS = [
   0xff616161, 0xff0288d1, 0xfff9a825,
 ].map((color) => color | 0)
 
+export const micrometers = (mm) => Math.round(mm * 1000)
+
 export const HIGHLIGHTER_WIDTH_RANGE_MM = [1, 10]
 export const HIGHLIGHTER_WIDTHS_MM = [3, 5, 8]
 /** 百分比。再低就幾乎看不見。 */
 export const OPACITY_RANGE = [10, 100]
 export const withOpacity = (color, percent) => (color & 0xffffff) | (Math.round((percent / 100) * 255) << 24)
 export const opacityOf = (color) => Math.round(((color >>> 24) * 100) / 255)
+const HIGHLIGHTER_SLOT_COLORS = [
+  0xffdc00, 0x3cdc3c, 0xff46a0, 0x28a0ff, 0xff8c00, 0xa050ff, 0x00d2d2, 0xff3c3c, 0xb4e600, 0xb4783c, 0x5a6eff, 0x969696,
+].map((color) => withOpacity(color, 45))
 /** 黃、綠、粉紅、藍。 */
-export const HIGHLIGHTER_COLORS = [0xffdc00, 0x3cdc3c, 0xff46a0, 0x28a0ff].map((color) => withOpacity(color, 45))
+export const HIGHLIGHTER_COLORS = HIGHLIGHTER_SLOT_COLORS.slice(0, 4)
 
 const DEFAULTS = Object.freeze({
   highlighter: { widthMicrometers: 5000, color: HIGHLIGHTER_COLORS[0], pressurePercent: null },
-  pens: COMMON_COLORS.slice(0, PEN_COUNT).map((color) => ({ ...DEFAULT_STYLE, color, line: 'solid' })),
-  active: 0,
+  pen: { ...DEFAULT_STYLE, color: COMMON_COLORS[0], line: 'solid' },
+  colors: COMMON_COLORS,
+  widths: COMMON_WIDTHS_MM.map(micrometers),
+  highlighterColors: HIGHLIGHTER_SLOT_COLORS,
+  highlighterWidths: HIGHLIGHTER_WIDTHS_MM.map(micrometers),
+  colorCount: DEFAULT_COUNT,
+  widthCount: DEFAULT_COUNT,
+  highlighterColorCount: DEFAULT_COUNT,
   eraserMode: 'stroke',
   eraserMm: DEFAULT_ERASER_MM,
   shapes: true,
@@ -64,17 +78,45 @@ function validHighlighter(saved) {
   return isValid ? { widthMicrometers, color, pressurePercent: null } : DEFAULTS.highlighter
 }
 
+const isOpaque = (color) => Number.isInteger(color) && color === (color | 0) && color >>> 24 === 0xff
+const isMarker = (color) => Number.isInteger(color) && color === (color | 0) && isBetween(opacityOf(color), OPACITY_RANGE)
+const isWidth = (range) => (width) => Number.isInteger(width) && isBetween(width / 1000, range)
+
+/** 壞掉的格子換成同一格的預設值，格數固定。 */
+const validSlots = (saved, isValid, defaults) => defaults.map((fallback, i) => (isValid(saved?.[i]) ? saved[i] : fallback))
+const validCount = (count, range) => (Number.isInteger(count) && isBetween(count, range) ? count : DEFAULT_COUNT)
+
+/** 以前是三支各有顏色與粗細的快捷筆。它們的顏色與粗細排在前面，其餘依序補上。 */
+function fromPens(saved) {
+  if (!Array.isArray(saved?.pens)) return saved
+  const pens = COMMON_COLORS.slice(0, 3).map((color, i) => validPen(saved.pens[i], { ...DEFAULTS.pen, color }))
+  const filled = (values, defaults) => [...new Set([...values, ...defaults])].slice(0, defaults.length)
+  const widths = filled(pens.map((pen) => pen.widthMicrometers), DEFAULTS.widths)
+  return {
+    ...saved,
+    pen: pens[saved.active] ?? pens[0],
+    colors: filled(pens.map((pen) => pen.color), COMMON_COLORS),
+    widths: [...widths.slice(0, DEFAULT_COUNT).sort((a, b) => a - b), ...widths.slice(DEFAULT_COUNT)],
+  }
+}
+
 /** 讀不出來的部分用預設值。storage 可能不能用（無痕模式、空間不足）。 */
 export function loadPrefs(storage) {
   let saved = null
   try {
-    saved = JSON.parse(storage().getItem(KEY))
+    saved = fromPens(JSON.parse(storage().getItem(KEY)))
   } catch {
     // 用預設值。
   }
   return {
-    pens: DEFAULTS.pens.map((pen, index) => validPen(saved?.pens?.[index], pen)),
-    active: Number.isInteger(saved?.active) && isBetween(saved.active, [0, PEN_COUNT - 1]) ? saved.active : 0,
+    pen: validPen(saved?.pen, DEFAULTS.pen),
+    colors: validSlots(saved?.colors, isOpaque, DEFAULTS.colors),
+    widths: validSlots(saved?.widths, isWidth(WIDTH_RANGE_MM), DEFAULTS.widths),
+    highlighterColors: validSlots(saved?.highlighterColors, isMarker, DEFAULTS.highlighterColors),
+    highlighterWidths: validSlots(saved?.highlighterWidths, isWidth(HIGHLIGHTER_WIDTH_RANGE_MM), DEFAULTS.highlighterWidths),
+    colorCount: validCount(saved?.colorCount, COLOR_COUNT_RANGE),
+    widthCount: validCount(saved?.widthCount, WIDTH_COUNT_RANGE),
+    highlighterColorCount: validCount(saved?.highlighterColorCount, COLOR_COUNT_RANGE),
     highlighter: validHighlighter(saved?.highlighter),
     eraserMode: saved?.eraserMode === 'partial' ? 'partial' : 'stroke',
     eraserMm: Number.isFinite(saved?.eraserMm) ? snapEraser(saved.eraserMm) : DEFAULT_ERASER_MM,
@@ -91,13 +133,27 @@ export function savePrefs(storage, prefs) {
   }
 }
 
-export const activePen = (prefs) => prefs.pens[prefs.active]
+/**
+ * 工具列上的格子。使用螢光筆時換成它自己的，其他工具都顯示筆的。
+ * 回傳 { style, colors, widths }，style 是這支筆目前的樣式，key 是它在 Prefs 的名稱。
+ */
+export const slotsOf = (prefs, tool) => (tool === 'highlighter'
+  ? { key: 'highlighter', style: prefs.highlighter, colors: prefs.highlighterColors.slice(0, prefs.highlighterColorCount), widths: prefs.highlighterWidths }
+  : { key: 'pen', style: prefs.pen, colors: prefs.colors.slice(0, prefs.colorCount), widths: prefs.widths.slice(0, prefs.widthCount) })
 
-/** 只改目前這一格，其他格不變。 */
-export const adjustPen = (prefs, change) => ({
-  ...prefs,
-  pens: prefs.pens.map((pen, index) => (index === prefs.active ? { ...pen, ...change } : pen)),
-})
+/** 調整一格，並改用它。part 是 { color } 或 { widthMicrometers }，其他設定不變。 */
+export function adjustSlot(prefs, key, index, part) {
+  const name = `${key === 'pen' ? '' : 'highlighter'}${'color' in part ? 'Colors' : 'Widths'}`.replace(/^./, (letter) => letter.toLowerCase())
+  const [value] = Object.values(part)
+  return { ...prefs, [key]: { ...prefs[key], ...part }, [name]: prefs[name].map((it, i) => (i === index ? value : it)) }
+}
+
+/** 一排放不下時分成兩排。以筆與螢光筆中較多的計算，換工具時畫布才不會跳動。 */
+export function needsTwoRows(width, { colorCount, highlighterColorCount, widthCount, highlighterWidths }) {
+  const slots = Math.max(colorCount, highlighterColorCount) + Math.max(widthCount, highlighterWidths.length)
+  // 九個按鈕、四條分隔線、格子，以及左右各留給名稱與四個按鈕的寬度。
+  return width < 9 * 44 + 4 * 13 + slots * 40 + 2 * 190
+}
 
 /** 橡皮擦目前的工具名稱。 */
 export const eraserTool = (prefs) => (prefs.eraserMode === 'partial' ? 'eraser-partial' : 'eraser-stroke')
@@ -105,16 +161,14 @@ export const eraserTool = (prefs) => (prefs.eraserMode === 'partial' ? 'eraser-p
 export const isEraser = (tool) => tool === 'eraser-stroke' || tool === 'eraser-partial'
 
 /**
- * 按下工具列的結果：第一下選用（'select'），已經在使用時第二下才調整（'adjust'）。
+ * 按下工具的結果：第一下選用（'select'），已經在使用時第二下才調整（'adjust'）。
  *
- * @param {'pen'|'highlighter'|'eraser'|'lasso'|number} button 數字是第幾支快捷筆。
+ * @param {'pen'|'highlighter'|'eraser'|'lasso'} button
  */
-export function pressResult(button, tool, active) {
-  if (button === 'eraser') return isEraser(tool) ? 'adjust' : 'select'
-  if (button === 'highlighter') return tool === 'highlighter' ? 'adjust' : 'select'
+export function pressResult(button, tool) {
   // 圈選沒有可以調整的。
   if (button === 'lasso') return 'select'
-  return tool === 'pen' && (button === 'pen' || button === active) ? 'adjust' : 'select'
+  return (button === 'eraser' ? isEraser(tool) : tool === button) ? 'adjust' : 'select'
 }
 
 const snap = (value, stepsPerUnit, [low, high]) =>
@@ -129,7 +183,6 @@ export const snapHighlighterWidth = (mm) => snap(mm, 2, HIGHLIGHTER_WIDTH_RANGE_
 export const snapOpacity = (percent) => snap(percent, 0.2, OPACITY_RANGE)
 /** 每一格 5%。 */
 export const snapPressure = (percent) => Math.min(Math.max(Math.round(percent / 5) * 5, PRESSURE_RANGE[0]), PRESSURE_RANGE[1])
-export const micrometers = (mm) => Math.round(mm * 1000)
 
 /** 最多兩位小數，不留尾端的零。 */
 export const formatMm = (mm) => String(Math.round(mm * 100) / 100)

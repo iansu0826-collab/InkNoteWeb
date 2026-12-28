@@ -13,6 +13,8 @@ import { openDialog, toast } from '../ui/dialog.js';
 const host = document.getElementById('app');
 let screen = null;
 let isSwitching = false;
+/** 為了更新而存好並離開目前的筆記，回傳是否已經存好。在清單時沒有東西要存。 */
+let leaveNotebook = async () => true;
 const locks = new NotebookLocks();
 /** 放棄後仍有一次寫入沒有結束的筆記。這時重新打開的話，那次寫入可能蓋掉新的內容。 */
 const stuck = new Set();
@@ -119,7 +121,8 @@ async function start() {
   const showLibrary = () => show(async () => {
     screen?.destroy();
     host.replaceChildren();
-    return mountLibrary(host, { store, engine, onOpen: showEditor, onImport: importArchive, onReread: rereadOriginal, onExport: exportArchive, storageStatus });
+    leaveNotebook = async () => true;
+    return mountLibrary(host, { store, engine, onOpen: showEditor, onImport: importArchive, onReread: rereadOriginal, onExport: exportArchive, storageStatus, updates: window.inkNoteUpdate });
   });
 
   const showEditor = (notebookId) => show(async () => {
@@ -175,8 +178,9 @@ async function start() {
       },
     });
     controller.attachView(editor.viewHost);
-    onAsked = async () => {
-      if (isLeaving) return;
+    /** 存好並回到清單。回傳是否已經存好。 */
+    const leaveFor = async (reason) => {
+      if (isLeaving) return false;
       isLeaving = true;
       try {
         await controller.close();
@@ -185,12 +189,15 @@ async function start() {
         console.error(error);
         isLeaving = false;
         if (lock.isTaken) onTaken();
-        return;
+        return false;
       }
       lock.release();
       await showLibrary();
-      toast('這本筆記已改在另一個畫面打開');
+      toast(reason);
+      return true;
     };
+    onAsked = () => leaveFor('這本筆記已改在另一個畫面打開');
+    leaveNotebook = () => leaveFor('正在更新 InkNote，筆記已經存好');
     onTaken = async () => {
       if (isLeaving) return;
       isLeaving = true;
@@ -201,6 +208,10 @@ async function start() {
     return editor;
   });
 
+  // 對話框裡打到一半的內容還沒進筆記，正在切換畫面時也不能確定已經存好。
+  if (window.inkNoteUpdate) {
+    window.inkNoteUpdate.leave = async () => !isSwitching && !document.querySelector('dialog[open]') && leaveNotebook();
+  }
   // 先請系統保留，清單才會顯示正確的狀態。瀏覽器若要詢問使用者，不可擋住啟動。
   await Promise.race([requestPersistence(), new Promise((resolve) => setTimeout(resolve, 1000))]);
   await showLibrary();

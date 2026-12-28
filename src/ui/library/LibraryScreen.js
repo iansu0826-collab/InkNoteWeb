@@ -29,9 +29,10 @@ const WIDE = '(min-width: 840px) and (orientation: landscape)'
  * @param {(notebookId: number) => Promise<any>} options.onExport
  * @param {object | (() => Promise<object>)} [options.storageStatus] 給函式時，回到畫面會重新查詢。
  * @param [options.engine] 有給才畫第一頁的縮圖，可以是 Promise。
+ * @param [options.updates] boot.js 的 inkNoteUpdate。
  * @returns {{destroy(): void}}
  */
-export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport, storageStatus, engine }) {
+export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport, storageStatus, engine, updates }) {
   const preferences = loadPreferences()
   const view = loadView()
   const thumbnails = engine ? new Thumbnails(store, engine) : null
@@ -53,11 +54,13 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
   /** 搜尋途中才有：{ input, texts }。輸入欄位不可重建，否則注音選字會中斷。 */
   let search = null
   const exporting = new Set()
+  let isUpdateSnoozed = false
 
   const sidebar = h('nav', { class: 'library-sidebar', 'aria-label': '側邊欄' })
   const rail = h('nav', { class: 'library-rail', 'aria-label': '區塊' })
   const bar = h('header', { class: 'library-bar' })
   const notice = h('div', { class: 'library-notice' })
+  const updateNotice = h('div', { class: 'notice-card is-notice library-update', role: 'status', hidden: true })
   const list = h('div', { class: 'library-list' })
   const scroller = h('div', { class: 'library-scroller', tabindex: '-1' }, notice, list)
   const warnings = h('div', { class: 'library-warnings', role: 'alert' })
@@ -66,7 +69,7 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     { class: 'library-create', type: 'button', 'aria-label': '新增筆記', on: { click: createNotebook } },
     icon('pen'),
   )
-  const main = h('main', { class: 'library-main' }, bar, scroller, warnings, createButton)
+  const main = h('main', { class: 'library-main' }, bar, updateNotice, scroller, warnings, createButton)
   const scrim = h('div', { class: 'library-scrim', on: { click: () => showOverlay(false) } })
   const progress = h('div', { class: 'library-busy', role: 'status', hidden: true }, h('span', { text: '處理中…' }))
   const picker = h('input', {
@@ -367,6 +370,48 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     ['刪除資料夾…', () => deleteFolder(folder), DANGER],
   ]
 
+  function renderUpdate() {
+    const isShown = !!updates?.available && !isUpdateSnoozed
+    if (updateNotice.hidden === !isShown) return
+    updateNotice.hidden = !isShown
+    updateNotice.replaceChildren(...(isShown ? [
+      icon('notice'),
+      h('p', { text: '有新版本可以更新。只會換掉程式，筆記不受影響。' }),
+      h('span', { class: 'notice-actions' },
+        textButton('稍後', 'update-later', () => { isUpdateSnoozed = true; render() }, 'button is-plain'),
+        textButton('立即更新', 'update', update)),
+    ] : []))
+  }
+
+  async function update() {
+    if (busyCount || exporting.size) return toast('請等目前的工作完成後再更新')
+    const [button] = [...updateNotice.querySelectorAll('[data-key="update"]')]
+    button.disabled = true
+    button.textContent = '更新中…'
+    // 成功時會重新載入，不會回到這裡。
+    if (await updates.applyNow().catch((error) => { console.error(error); return false })) return
+    if (signal.aborted) return
+    button.disabled = false
+    button.textContent = '立即更新'
+    openDialog({
+      title: '還不能更新',
+      body: h('p', { text: 'InkNote 還在另一個畫面或分頁打開，可能停在對話框、還沒存好，或沒有回應。請先把它關掉，再按一次「立即更新」。不需要清除瀏覽器資料，那樣會刪掉筆記。' }),
+      actions: [{ label: '知道了', kind: 'primary' }],
+      signal,
+    })
+  }
+
+  async function checkUpdate() {
+    toast('正在檢查，有新版本時會先下載…')
+    const found = await updates.check()
+    if (signal.aborted) return
+    if (found === 'ready') {
+      hideToast()
+      isUpdateSnoozed = false
+      render()
+    } else toast(found === 'latest' ? '已經是最新版本' : '沒有完成。請確認網路後再試一次')
+  }
+
   function moreMenu() {
     const sort = (key) => () => {
       preferences.sort = key
@@ -379,6 +424,7 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
       null,
       ['依最近修改排序', sort('modified'), { checked: preferences.sort === 'modified' }],
       ['依名稱排序', sort('name'), { checked: preferences.sort === 'name' }],
+      ...(updates?.check ? [null, ['檢查更新', checkUpdate]] : []),
     ]
   }
 
@@ -407,6 +453,7 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     renderSidebar()
     renderBar()
     renderNotice()
+    renderUpdate()
     renderList()
     renderWarnings()
     createButton.hidden = !snapshot || search !== null || view.section === 'trash'
@@ -728,6 +775,7 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
   document.addEventListener('keydown', onKey, { signal })
   document.addEventListener('visibilitychange', onVisible, { signal })
   wide.addEventListener('change', render, { signal })
+  window.addEventListener('inknote-update', render, { signal })
   // 自己的操作完成後本來就會重新讀取。
   const unsubscribe = store.onChange(() => {
     if (busyCount === 0) refresh()

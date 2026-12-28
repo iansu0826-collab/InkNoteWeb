@@ -1,9 +1,10 @@
 // 啟動主程式、處理無法啟動的情況，並管理離線版本的更新。
 // 主程式啟動後要設定 document.documentElement.dataset.ready；失敗時發出 inknote-failed（detail 是錯誤）。
 // 新版本下載完整時發出 inknote-update。主程式回到清單、而且都存好之後呼叫 inkNoteUpdate.apply()。
+// 使用者按下更新時呼叫 inkNoteUpdate.applyNow()，會先請其他分頁存好；主程式要設定 inkNoteUpdate.leave。
 (() => {
   const SLOW_MILLIS = 20_000;
-  const UPDATE_EVERY = 60 * 60 * 1000;
+  const UPDATE_EVERY = 10 * 60 * 1000; // 與 GitHub Pages 的快取時間相同
   const FETCH_MILLIS = 10_000;
   const RETRY_WAITS = [500, 1500]; // 第一次之後再試兩次
   const MAX_RELOADS = 2;
@@ -121,31 +122,66 @@
   // 使用中的版本若在別處被換掉，這一頁要等到 apply() 才重新載入，不打斷書寫。
   let isOutdated = false;
   let onSwitched = () => {};
+  let isLeaving = false; // 已經為了別的分頁的更新存好，換了版本就重新載入
   const hadController = !!workers?.controller;
 
-  function ask(worker) {
+  function ask(worker, asksOthers) {
     return new Promise((resolve) => {
       const { port1, port2 } = new MessageChannel();
       port1.onmessage = (event) => resolve(event.data.ok);
-      worker.postMessage({ type: 'activate' }, [port2]);
+      worker.postMessage({ type: 'activate', asksOthers }, [port2]);
     });
   }
 
   /** 換到已下載完整的新版本並重新載入。沒有新版本或還有其他分頁時回傳 false。 */
-  async function apply() {
+  async function apply({ asksOthers = false } = {}) {
     if (!workers) return false;
     if (!isOutdated) {
       const waiting = (await workers.getRegistration())?.waiting;
       if (!waiting || !workers.controller) return false;
       const switched = new Promise((resolve) => { onSwitched = () => resolve(true); });
-      if (!(await within(ask(waiting), 3000, false))) return false;
+      if (!(await within(ask(waiting, asksOthers), asksOthers ? 9000 : 3000, false))) return false;
       if (!(await within(switched, 5000, false))) return false;
     }
     location.reload();
     return true;
   }
 
-  window.inkNoteUpdate = { available: false, apply };
+  /** 使用者按下更新。回傳 false 代表還有其他畫面沒有存好或沒有回應。 */
+  async function applyNow() {
+    const registration = await workers.getRegistration();
+    // 強制重新整理的頁面沒有控制者；新版本已經在別處啟用時也只需要重新載入。
+    if (!workers.controller || (!registration?.waiting && !isOutdated)) {
+      location.reload();
+      return true;
+    }
+    return apply({ asksOthers: true });
+  }
+
+  /** 立刻檢查。回傳 'ready'（可以更新）、'latest' 或 'failed'（離線，或下載沒有完成）。 */
+  async function check() {
+    try {
+      const registration = await workers.getRegistration();
+      if (!registration) return 'failed';
+      await registration.update();
+      const next = registration.installing;
+      if (next) {
+        await new Promise((resolve) => {
+          const settle = () => { if (next.state !== 'installing') resolve(); };
+          next.addEventListener('statechange', settle);
+          settle();
+        });
+        if (next.state === 'redundant') return 'failed';
+      }
+      if (!registration.waiting && !isOutdated) return 'latest';
+      announce();
+      return 'ready';
+    } catch {
+      return 'failed';
+    }
+  }
+
+  window.inkNoteUpdate = { available: false, apply, applyNow, check: workers ? check : null, leave: async () => true };
 
   function announce() {
     window.inkNoteUpdate.available = true;
@@ -170,13 +206,22 @@
     if (workers) {
       workers.addEventListener('controllerchange', () => {
         if (hadController) isOutdated = true;
+        if (isLeaving) location.reload();
         onSwitched();
       });
       workers.addEventListener('message', (event) => {
         if (event.data?.type === 'update-ready') announce();
+        if (event.data?.type !== 'leave') return;
+        const [port] = event.ports;
+        Promise.resolve(window.inkNoteUpdate.leave()).catch(() => false).then((ok) => {
+          isLeaving = ok;
+          port.postMessage({ ok });
+        });
       });
       // 還沒載入主程式，這時換版本最安全。
       if (await within(apply().catch(() => false), 9000, false)) return;
+      // 有其他分頁而沒有換成時，由畫面詢問使用者。
+      if (await within(workers.getRegistration().then((it) => !!it?.waiting, () => false), 1000, false)) announce();
     }
     // 重試中有自己的期限，結束時會說明是哪個檔案，所以重新計時。
     const watchSlow = () => setTimeout(() => {

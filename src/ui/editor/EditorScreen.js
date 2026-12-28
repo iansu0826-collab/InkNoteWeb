@@ -23,9 +23,11 @@ import {
   SLOW_SAVE_MILLIS, inputReport, suggestionsSide,
 } from './logic.js'
 import { mountOverview, styleItems } from './PageOverview.js'
-import { eraserPanel, highlighterPanel, openPanel, penPanel, stylePanel } from './panels.js'
 import {
-  activePen, adjustPen, eraserTool, formatMm, isEraser, loadPrefs, pressResult, savePrefs,
+  colorSlotPanel, eraserPanel, highlighterPanel, openPanel, penPanel, PIXELS_PER_MM, stylePanel, toolbarSettings, widthSlotPanel,
+} from './panels.js'
+import {
+  adjustSlot, eraserTool, formatMm, isEraser, loadPrefs, needsTwoRows, pressResult, savePrefs, slotsOf,
 } from './prefs.js'
 
 const BAR_MARGIN = 16
@@ -75,23 +77,30 @@ export function mountEditor(host, { controller, onBack, engine }) {
     highlighter: iconButton('highlighter', '螢光筆', () => press('highlighter')),
     eraser: iconButton('eraser', '橡皮擦', () => press('eraser')),
     lasso: iconButton('lasso', '圈選', () => press('lasso')),
+    part: iconButton('part', '插入電路符號', insertPart),
+    shapes: iconButton('shape', '停頓變圖形', () => changeRecognition({ shapes: !prefs.shapes })),
+    circuits: iconButton('circuit', '電路符號建議', () => changeRecognition({ circuits: !prefs.circuits })),
   }
-  const pens = prefs.pens.map((_, index) => {
-    const dot = h('span', { class: 'pen-dot' })
-    const button = h('button', { type: 'button', class: 'icon-button pen-slot', on: { click: () => press(index) } }, dot)
-    return { button, dot }
-  })
+  const highlighterMark = h('span', { class: 'tool-mark' })
+  tools.highlighter.append(highlighterMark)
+  const penMark = h('span', { class: 'tool-mark' })
+  tools.pen.append(penMark)
+  /** 常用色與常用粗細。格數改變時才重建，面板才不會失去它的按鈕。 */
+  const colorSlots = h('div', { class: 'editor-slots', role: 'group', 'aria-label': '常用色' })
+  const widthSlots = h('div', { class: 'editor-slots', role: 'group', 'aria-label': '常用粗細' })
   const undo = iconButton('undo', '復原', () => quiet(controller.undo()))
   const redo = iconButton('redo', '重做', () => quiet(controller.redo()))
   const pagesButton = iconButton('pages', '頁面預覽', openOverview)
+  const plus = iconButton('plus', '插入', openInsert)
   const styleButton = iconButton('style', '頁面底紋', chooseStyle)
   const more = iconButton('more', '更多', openMore)
-  for (const button of [styleButton, more]) button.setAttribute('aria-haspopup', 'menu')
+  for (const button of [plus, styleButton, more]) button.setAttribute('aria-haspopup', 'menu')
   const bar = h('header', { class: 'editor-bar' },
     h('div', { class: 'editor-title' }, back, name),
     h('div', { class: 'editor-tools', role: 'toolbar', 'aria-label': '書寫工具' },
-      tools.pen, tools.highlighter, tools.eraser, tools.lasso, separator(), ...pens.map((pen) => pen.button), separator(), undo, redo),
-    h('div', { class: 'editor-actions' }, pagesButton, styleButton, more))
+      tools.pen, tools.highlighter, tools.eraser, tools.lasso, tools.part, separator(), colorSlots, separator(),
+      undo, redo, separator(), tools.shapes, tools.circuits, separator(), widthSlots),
+    h('div', { class: 'editor-actions' }, plus, pagesButton, styleButton, more))
 
   // ---- 畫布上面的東西 ----
 
@@ -147,27 +156,51 @@ export function mountEditor(host, { controller, onBack, engine }) {
   }
 
   function press(button) {
-    if (pressResult(button, controller.state.tool, prefs.active) === 'adjust') {
+    if (pressResult(button, controller.state.tool) === 'adjust') {
       if (button === 'highlighter') return togglePanel(tools.highlighter, '調整螢光筆', () => highlighterPanel(prefs.highlighter, changeHighlighter,
         () => pickColor((color) => changeHighlighter({ color: highlighterColorFor(color, prefs.highlighter.color) }))))
       if (button === 'eraser') return togglePanel(tools.eraser, '橡皮擦', () => eraserPanel(prefs, changeEraser))
-      const anchor = button === 'pen' ? tools.pen : pens[button].button
-      return togglePanel(anchor, `調整第 ${prefs.active + 1} 支筆`, () => penPanel(activePen(prefs), changePen, () => pickColor((color) => changePen({ color }))))
+      return togglePanel(tools.pen, '調整筆', () => penPanel(prefs.pen, changePen, () => pickColor((color) => changePen({ color }))))
     }
     closePanel()
-    if (typeof button === 'number' || button === 'pen') {
-      if (button !== 'pen') setPrefs({ active: button })
-      controller.setPenStyle(activePen(prefs))
-      controller.setTool('pen')
-    } else if (button === 'highlighter') {
-      controller.setPenStyle(prefs.highlighter)
-      controller.setTool('highlighter')
+    if (button === 'pen' || button === 'highlighter') {
+      controller.setPenStyle(prefs[button])
+      controller.setTool(button)
     } else {
       // 停頓後的選項與選取的按鈕在同一個位置。
       if (button === 'lasso') controller.dismissSuggestions()
       controller.setTool(button === 'eraser' ? eraserTool(prefs) : button)
     }
     return render()
+  }
+
+  /** 按下一格：第一下選用，已經在使用時第二下才調整。part 是這一格的內容，makePanel 收到調整後要呼叫的函式。 */
+  function pressSlot(button, index, part, label, makePanel) {
+    const { tool } = controller.state
+    const { key, style } = slotsOf(prefs, tool)
+    const [name] = Object.keys(part)
+    if (tool === key && style[name] === part[name]) {
+      return togglePanel(button, label, () => makePanel(style, key === 'highlighter', (change) => useStyle(adjustSlot(prefs, key, index, change), key)))
+    }
+    closePanel()
+    controller.setTool(key)
+    useStyle({ [key]: { ...style, ...part } }, key)
+  }
+  function useStyle(part, key) {
+    setPrefs(part)
+    controller.setPenStyle(prefs[key])
+    render()
+  }
+  function pressColor(index) {
+    const button = colorSlots.children[index]
+    const color = slotsOf(prefs, controller.state.tool).colors[index]
+    if (!button) return
+    pressSlot(button, index, { color }, '調整常用色', (style, isHighlighter, change) => colorSlotPanel(style, isHighlighter, change,
+      () => pickColor((picked) => change({ color: isHighlighter ? highlighterColorFor(picked, prefs.highlighter.color) : picked }))))
+  }
+  function pressWidth(index) {
+    const widthMicrometers = slotsOf(prefs, controller.state.tool).widths[index]
+    pressSlot(widthSlots.children[index], index, { widthMicrometers }, '調整常用粗細', widthSlotPanel)
   }
 
   /** 蓋一層接收下一次點擊，點到的顏色交給 onColor。按 Esc 或點工具列就取消。 */
@@ -194,17 +227,8 @@ export function mountEditor(host, { controller, onBack, engine }) {
     stage.append(cover)
   }
 
-  function changePen(part) {
-    setPrefs(adjustPen(prefs, part))
-    controller.setPenStyle(activePen(prefs))
-    render()
-  }
-
-  function changeHighlighter(part) {
-    setPrefs({ highlighter: { ...prefs.highlighter, ...part } })
-    controller.setPenStyle(prefs.highlighter)
-    render()
-  }
+  const changePen = (part) => useStyle({ pen: { ...prefs.pen, ...part } }, 'pen')
+  const changeHighlighter = (part) => useStyle({ highlighter: { ...prefs.highlighter, ...part } }, 'highlighter')
 
   function changeEraser(part) {
     setPrefs(part)
@@ -230,6 +254,24 @@ export function mountEditor(host, { controller, onBack, engine }) {
     if (style) quiet(controller.setPageStyle([currentPageId], style))
   }
 
+  async function openInsert() {
+    closePanel()
+    const run = await openMenu(plus, [
+      { label: '圖片…', value: insertImage },
+      { label: 'PDF…', value: () => importPdf(root, controller, quiet) },
+      { label: '文字…', value: insertText },
+    ])
+    run?.()
+  }
+
+  function changeToolbar() {
+    openDialog({
+      title: '工具列設定',
+      body: toolbarSettings(prefs, (part) => { setPrefs(part); render() }),
+      actions: [{ label: '完成', kind: 'primary' }],
+    })
+  }
+
   async function openMore() {
     closePanel()
     const { readOnly, zoom, currentPageId } = controller.state
@@ -242,14 +284,8 @@ export function mountEditor(host, { controller, onBack, engine }) {
       { label: '在後面新增一頁', disabled: readOnly, value: () => quiet(controller.addPage(currentPageId)) },
       { label: '紙張大小…', disabled: readOnly, value: changePaper },
       { label: '頁面範本…', disabled: readOnly, value: chooseTemplate },
-      { label: '插入圖片…', disabled: readOnly, value: insertImage },
-      { label: '插入 PDF…', disabled: readOnly, value: () => importPdf(root, controller, quiet) },
-      { label: '插入文字…', disabled: readOnly, value: insertText },
-      { label: '插入電路符號…', disabled: readOnly, value: insertPart },
       ...zoomItems,
-      null,
-      { label: `${prefs.shapes ? '關閉' : '開啟'}停頓變圖形`, disabled: readOnly, value: () => changeRecognition({ shapes: !prefs.shapes }) },
-      { label: `${prefs.circuits ? '關閉' : '開啟'}電路符號建議`, disabled: readOnly, value: () => changeRecognition({ circuits: !prefs.circuits }) },
+      { label: '工具列設定…', value: changeToolbar },
       null,
       { label: '匯出 PDF', value: () => exportPdf(controller) },
       { label: '這一頁匯出 PNG', value: () => exportImage(controller, 'image/png') },
@@ -322,10 +358,11 @@ export function mountEditor(host, { controller, onBack, engine }) {
   }
 
   async function insertPart() {
+    closePanel()
     const lines = await askPart()
     if (!lines) return
     // 用一般的筆的粗細與顏色，不用螢光筆的。
-    controller.setPenStyle(activePen(prefs))
+    controller.setPenStyle(prefs.pen)
     quiet(controller.insertPart(lines))
   }
 
@@ -374,13 +411,14 @@ export function mountEditor(host, { controller, onBack, engine }) {
   function changeRecognition(part) {
     setPrefs(part)
     controller.setRecognition(part)
+    render()
   }
 
   function openStylePanel() {
     const { selection } = controller.state
     if (!selection) return
     togglePanel(styleOfSelection, '選取的筆跡的樣式', () =>
-      stylePanel(selection.style, selection.isHighlighter ? [prefs.highlighter.color] : prefs.pens.map((pen) => pen.color),
+      stylePanel(selection.style, selection.isHighlighter ? [prefs.highlighter.color] : slotsOf(prefs, 'pen').colors,
         (part) => quiet(controller.selectionRestyle(part)), selection.isHighlighter))
   }
 
@@ -442,16 +480,13 @@ export function mountEditor(host, { controller, onBack, engine }) {
     setPressed(tools.highlighter, tool === 'highlighter')
     setPressed(tools.eraser, isEraser(tool))
     setPressed(tools.lasso, tool === 'lasso')
-    pens.forEach(({ button, dot }, index) => {
-      const pen = prefs.pens[index]
-      const mm = pen.widthMicrometers / 1000
-      setPressed(button, tool === 'pen' && index === prefs.active)
-      button.setAttribute('aria-label', `第 ${index + 1} 支筆，${hexOf(pen.color)}，${formatMm(mm)} 毫米`)
-      dot.style.background = cssColor(pen.color)
-      // 粗細放大顯示，同色時才分得出來。
-      dot.style.width = dot.style.height = `${Math.round(10 + Math.min(mm, 3) * 6)}px`
-    })
-    for (const button of [...Object.values(tools), ...pens.map((pen) => pen.button), styleButton]) button.disabled = readOnly
+    setPressed(tools.shapes, prefs.shapes)
+    setPressed(tools.circuits, prefs.circuits)
+    penMark.dataset.line = prefs.pen.line
+    highlighterMark.style.background = cssColor(prefs.highlighter.color | (0xff << 24))
+    renderSlots(tool)
+    bar.classList.toggle('is-two-rows', needsTwoRows(root.clientWidth, prefs))
+    for (const button of [...Object.values(tools), ...colorSlots.children, ...widthSlots.children, plus, styleButton]) button.disabled = readOnly
     undo.disabled = readOnly || !canUndo
     redo.disabled = readOnly || !canRedo
     const page = pages.findIndex((candidate) => candidate.id === currentPageId) + 1
@@ -464,6 +499,37 @@ export function mountEditor(host, { controller, onBack, engine }) {
     renderSuggestions(state)
     renderSelection(state)
     overview?.update()
+  }
+
+  function renderSlots(tool) {
+    const { key, style, colors, widths } = slotsOf(prefs, tool)
+    const fill = (box, values, run) => {
+      if (box.children.length === values.length) return
+      closePanel()
+      box.replaceChildren(...values.map((_, index) =>
+        h('button', { type: 'button', class: 'icon-button editor-slot', on: { click: () => run(index) } }, h('span'))))
+    }
+    const name = key === 'highlighter' ? '螢光筆' : ''
+    fill(colorSlots, colors, pressColor)
+    colors.forEach((color, index) => {
+      const button = colorSlots.children[index]
+      setPressed(button, tool === key && color === style.color)
+      button.setAttribute('aria-label', `${name}常用色 ${index + 1}，${hexOf(color)}`)
+      button.firstChild.className = 'color-dot'
+      button.firstChild.style.background = cssColor(color | (0xff << 24))
+    })
+    fill(widthSlots, widths, pressWidth)
+    widths.forEach((width, index) => {
+      const button = widthSlots.children[index]
+      const mm = width / 1000
+      setPressed(button, tool === key && width === style.widthMicrometers)
+      button.setAttribute('aria-label', `${name}粗細 ${formatMm(mm)} 毫米`)
+      const line = button.firstChild
+      line.className = `width-line${key === 'highlighter' ? ' is-marker' : ''}`
+      // 筆接近實際粗細；螢光筆比工具列還高，按比例縮小。
+      line.style.height = `${Math.max(1.5, mm * (key === 'highlighter' ? 1.8 : PIXELS_PER_MM))}px`
+      line.style.background = key === 'highlighter' ? cssColor(style.color | (0xff << 24)) : ''
+    })
   }
 
   function renderSave({ saveState, saveError }) {
@@ -617,12 +683,12 @@ export function mountEditor(host, { controller, onBack, engine }) {
     if (action === 'paste' && !canPaste) return
     event.preventDefault()
     if (editing[action]) quiet(editing[action]())
-    else if (!event.repeat) press(action.startsWith('pen-') ? Number(action.slice(4)) : action)
+    else if (!event.repeat) (action.startsWith('pen-') ? pressColor(Number(action.slice(4))) : press(action))
   }, { signal })
 
   // ---- 開始 ----
 
-  controller.setPenStyle(activePen(prefs))
+  controller.setPenStyle(prefs.pen)
   controller.setEraserSize(prefs.eraserMm)
   controller.setRecognition({ shapes: prefs.shapes, circuits: prefs.circuits })
   // 一律從筆開始，避免一打開就誤擦。

@@ -4,21 +4,21 @@
 
 // 建置時換成 { version, files: { 路徑: sha256 } }。沒有建置時是 null，全部直接連網。
 const MANIFEST = {
- "version": "8937deb657dcc3a0",
+ "version": "1a30d654dee31de5",
  "files": {
   "boot.css": "fc59927a371e3024bbab4d80430f6745eaabfaf6d6c19c56dfc23b1bc500d68e",
-  "boot.js": "0c77b4ab941cb7a98a56e8c962d44d68227c9026702b16dc1da406e6a4cfb1e3",
+  "boot.js": "d71a0e61bfbeab8f70b36cdc71997d47fd09dafb7fff14b1e796d7ab6beaf643",
   "icons/icon-180.png": "f9f7c33e266352f2313e7f98ecd0ce7a15e36e6cbb3466a428f3109d1008df58",
   "icons/icon-192.png": "1142e1dda8b120f5705a3fa28ecfc1d048ae0bcbf2528f7e4f9c153676f6e024",
   "icons/icon-512.png": "65bb0555515576407e96bb7b664bbbc665a5d05a43fc9452c1e54f007bfb7233",
   "icons/maskable-192.png": "51a40a14cb43fce8f763fd7dad4b54b1a3d7e4b25fbfc431e61d6243571124d6",
   "icons/maskable-512.png": "ffa3095a2165cc74733e0adc0a4210ed82ddabb287bd8da4f5677ec329e894d3",
-  "index.html": "a94bbe8ea1241eecb4a6fc7b1ebe5a04c298087c9c6afc15e15f527fc25874ec",
+  "index.html": "4d39c0820326c738dcca247989a272049f25fd3877c3374949098ae813c70837",
   "licenses.txt": "82daa85b882bccdf3c91040063079618dba0029c703f9dc5933d810aafcd5830",
   "manifest.webmanifest": "da77c224dfc93c7fc9b2fe64846ff6193a416325eab40e4a1c6d28b591a1b47b",
   "src/app/controller.js": "8eec0c8010cfc4f8b6dd3ee831683ff81802985a5a3e7afc645bc150933be17a",
   "src/app/history.js": "b6d3257c309577af9074dd7450bbee7e92c831ad6b36255732fd36c9d5f7d9a4",
-  "src/app/main.js": "8079021f46acc5c8cbe782eae592a90324732aa02c5f9cf61283c912e3b91ef2",
+  "src/app/main.js": "6203c898a823d08acb7fed9f9787dc82acdeaf8e872ce8ef97073face9e17a73",
   "src/app/notebook-lock.js": "60b27f2a255af75cf2ed858db81a845918bf74bf349bea20702c54a15de63770",
   "src/app/save-queue.js": "e6febb586ab064ff47d0d8c7191621ba57745edd37b2665ca792b93e48d7d8a7",
   "src/app/storage.js": "f93a39d4c6ce4452711cb6e8e0a14c1accab27e4211b66065839440ad14d9df4",
@@ -65,26 +65,26 @@ const MANIFEST = {
   "src/store/store.js": "b87e0462fc20f14fa67d71b7787afbc26796b0db9203f4c46d96e9a8f157376e",
   "src/ui/base.css": "a3fd1e17c1cc343bbd29e881efb5317c169b2e74622acb481a0fcf0006966fcc",
   "src/ui/dialog.js": "f0a0c0db8f30216293b09d6967893472416c78e15535553e856e5c2ab88d8518",
-  "src/ui/editor/EditorScreen.js": "8c76cbd3b4ebaa7e9d7bc2e0fdeba2bd253d2ee28370be68b78461b6bcad684c",
+  "src/ui/editor/EditorScreen.js": "689286705097479da81ca2dbe1a8eb7e0d5489393c227a7214a424cbb81b76ed",
   "src/ui/editor/PageOverview.js": "0742c838a088dfb532c38ca1f2eeacc0d62360efc8e945615397c90389ffb23b",
   "src/ui/editor/color.js": "644da4735b93a998e2ec7a971be7bc6e984adeed19bce84af85ea37c2ccb54d9",
-  "src/ui/editor/editor.css": "e25e1e41c7fcd5ce6ac99aa6723977fda29d7f5f3b9f7a86c5dea972fc3a5db2",
+  "src/ui/editor/editor.css": "c6e0b34af9e19eed157cd61356604f5842a1e66d7b9f084f64758769c6e400cf",
   "src/ui/editor/exporting.js": "0302943d327415b557ffc8b3bddd48969f1005b180f05373d328e10b9d4005e1",
-  "src/ui/editor/icons.js": "c318fefb2386bd62119164cf809db5b2a67b5977bfd9a60af2abae01a0320be6",
+  "src/ui/editor/icons.js": "e5b67fc4ebf11285996b32da278d5f875173f7a8240ba536c6e5b8a649b07221",
   "src/ui/editor/images.js": "88dc6f2be49b07f1b9af57d8392f91ec83ab7aebddcb95a7ddba89b67d757fda",
   "src/ui/editor/logic.js": "a8314ead2b418db370d501e1319a659155fe624aa3dcbd506b4cf79a1307c2d2",
   "src/ui/editor/pageDrag.js": "daec5b30125792cc6bcbfcefd6ced904fac3383f113405aecde01f460696e490",
-  "src/ui/editor/panels.js": "40f25b3119e6a0991a7dc92ad11fa2b0c5d26b47e3c89da9eca230e65b38ae73",
+  "src/ui/editor/panels.js": "239d147617f46eccfe79d91dcba212f5fe2ca3cd161f8e3c3c43a2958ffd199f",
   "src/ui/editor/paper.js": "ed4aa91b0804b46bfc6064339dba171580ccda0882997ec61938697ec1874c84",
   "src/ui/editor/parts.js": "cf1ce279a55b0a8b9680d419eea50ec47ea360476de2086c8007e66060b00084",
   "src/ui/editor/pdf.js": "2b1a1d539d56c1f7e3189b15ac3fdf17b9dbd9f9b4f5f909ddb7e3d426667fee",
-  "src/ui/editor/prefs.js": "f5605712456329b965019a6d217aa9bda2ccb01c7e4e450615846c84e8ea975a",
+  "src/ui/editor/prefs.js": "565dd6329179fb58e05acebdb375b99df0a62cb2c1b8bb1b8004eb1e9fb57c61",
   "src/ui/editor/sample.js": "33a960e469d2386f450f5c998b32c6df7738af5dd3a1e7e50fa7b87e1c3e2424",
   "src/ui/editor/text.js": "1dd59b271b3686067351edc30edc469976985cc1fa471974bbef13afb39c22a9",
-  "src/ui/library/LibraryScreen.js": "724fed8b493cb60ea2a33bfd7515784177f4a610d093211ad3f2d2020f422080",
+  "src/ui/library/LibraryScreen.js": "a3b703db8216d483961f25fb64fc6a83d2b48e86c107f541317b60192ed6c9bf",
   "src/ui/library/dialogs.js": "72ecd56fde5809d23030756a864184bfb8bfe3249aa2df2986c2d622e14a9030",
   "src/ui/library/dom.js": "1437c8ab399822610d3d6ba304674b825a65a5751782e8783077652d03470a1e",
-  "src/ui/library/library.css": "7a796ceeb2798553642126bbcc5da4d7e488ca223dfce86287be18bc720dc065",
+  "src/ui/library/library.css": "d3722f18edd8dcebd20d144f9326dcb2ab6ae3a3089493e2605048c0f21f4b10",
   "src/ui/library/model.js": "e05d49b3a88aa8c0c7079183beb8a0ba4ce006c17a0a9d1cf21679c8d7717a58",
   "src/ui/library/preferences.js": "8ac30177b8d40eaf7283953b02e82724a72c1fdb1c7e90e1d30c697636d13e8a",
   "src/ui/library/thumbnails.js": "bceb9f59eb4ba6e3ba60ec3895a97574277d575dd15db484b63345021abb0b60",
@@ -304,6 +304,7 @@ const SCOPE = new URL(self.registration.scope);
 const PREFIX = `inknote:${SCOPE.pathname}:`;
 const CACHE = MANIFEST && PREFIX + MANIFEST.version;
 const isOwn = (name) => name.startsWith(PREFIX) && /^[0-9a-f]+$/.test(name.slice(PREFIX.length));
+const LEAVE_MILLIS = 6000;
 const urlOf = (path) => new URL(path, SCOPE).href;
 
 async function matches(bytes, path) {
@@ -346,6 +347,16 @@ async function pages() {
   return windows.filter((page) => page.url.startsWith(SCOPE.href));
 }
 
+/** 沒有回應時（例如在背景凍結，或是還不會回應的舊版）當成還沒存好。 */
+function askToLeave(page) {
+  return new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = (event) => { port1.close(); resolve(event.data.ok === true); };
+    setTimeout(() => { port1.close(); resolve(false); }, LEAVE_MILLIS);
+    page.postMessage({ type: 'leave' }, [port2]);
+  });
+}
+
 async function activate() {
   // 有更新的版本正在下載時先不清理，等它啟用時再清。
   if (!self.registration.installing && !self.registration.waiting) {
@@ -373,8 +384,9 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('message', (event) => {
   if (event.data?.type !== 'activate') return;
   event.waitUntil((async () => {
-    // 換版本會影響所有分頁，另一個分頁可能正在書寫。
-    const ok = (await pages()).length <= 1;
+    // 換版本會影響所有分頁，另一個分頁可能正在書寫。使用者按下更新時，先請其他分頁存好並離開筆記。
+    const others = (await pages()).filter((page) => page.id !== event.source?.id);
+    const ok = !others.length || (event.data.asksOthers === true && (await Promise.all(others.map(askToLeave))).every(Boolean));
     event.ports[0]?.postMessage({ ok });
     if (ok) await self.skipWaiting();
   })());
