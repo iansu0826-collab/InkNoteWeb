@@ -4,16 +4,16 @@
 
 // 建置時換成 { version, files: { 路徑: sha256 } }。沒有建置時是 null，全部直接連網。
 const MANIFEST = {
- "version": "1a30d654dee31de5",
+ "version": "ddb5c4d5033db70e",
  "files": {
   "boot.css": "fc59927a371e3024bbab4d80430f6745eaabfaf6d6c19c56dfc23b1bc500d68e",
-  "boot.js": "d71a0e61bfbeab8f70b36cdc71997d47fd09dafb7fff14b1e796d7ab6beaf643",
+  "boot.js": "50ea8a6a135c2098d75b4cbce96515befeff1167f8c0feb848f0daef0e57d72c",
   "icons/icon-180.png": "f9f7c33e266352f2313e7f98ecd0ce7a15e36e6cbb3466a428f3109d1008df58",
   "icons/icon-192.png": "1142e1dda8b120f5705a3fa28ecfc1d048ae0bcbf2528f7e4f9c153676f6e024",
   "icons/icon-512.png": "65bb0555515576407e96bb7b664bbbc665a5d05a43fc9452c1e54f007bfb7233",
   "icons/maskable-192.png": "51a40a14cb43fce8f763fd7dad4b54b1a3d7e4b25fbfc431e61d6243571124d6",
   "icons/maskable-512.png": "ffa3095a2165cc74733e0adc0a4210ed82ddabb287bd8da4f5677ec329e894d3",
-  "index.html": "4d39c0820326c738dcca247989a272049f25fd3877c3374949098ae813c70837",
+  "index.html": "67ae7b48087a633f85fa9c22eb2dd8f8ffb4bcb57d3e4f41ce294dab6f016995",
   "licenses.txt": "82daa85b882bccdf3c91040063079618dba0029c703f9dc5933d810aafcd5830",
   "manifest.webmanifest": "da77c224dfc93c7fc9b2fe64846ff6193a416325eab40e4a1c6d28b591a1b47b",
   "src/app/controller.js": "8eec0c8010cfc4f8b6dd3ee831683ff81802985a5a3e7afc645bc150933be17a",

@@ -8,6 +8,7 @@
   const FETCH_MILLIS = 10_000;
   const RETRY_WAITS = [500, 1500]; // 第一次之後再試兩次
   const MAX_RELOADS = 2;
+  const QUIET_MILLIS = 600;
   const RELOADS_KEY = 'inknote-boot-reloads';
   const MAIN = './src/app/main.js';
   // 啟動時一起載入的檔案。用到才載入的 import() 不算。
@@ -198,6 +199,13 @@
     });
   }
 
+  /** 舊版本還在提供這一頁的檔案時要求切換，Edge 會一直卡住，之後再要求也沒有用。所以等載入完，再多等一下。 */
+  async function settle() {
+    if (document.readyState !== 'complete') await within(new Promise((resolve) => addEventListener('load', resolve, { once: true })), 3000);
+    await new Promise((resolve) => setTimeout(resolve, QUIET_MILLIS));
+  }
+  const hasWaiting = () => within(workers.getRegistration().then((it) => !!it?.waiting, () => false), 1000, false);
+
   async function start() {
     document.getElementById('boot-retry').addEventListener('click', async () => {
       forgetReloads();
@@ -219,9 +227,12 @@
         });
       });
       // 還沒載入主程式，這時換版本最安全。
-      if (await within(apply().catch(() => false), 9000, false)) return;
-      // 有其他分頁而沒有換成時，由畫面詢問使用者。
-      if (await within(workers.getRegistration().then((it) => !!it?.waiting, () => false), 1000, false)) announce();
+      if (await hasWaiting()) {
+        await settle();
+        if (await within(apply().catch(() => false), 9000, false)) return;
+        // 有其他分頁而沒有換成時，由畫面詢問使用者。
+        if (await hasWaiting()) announce();
+      }
     }
     // 重試中有自己的期限，結束時會說明是哪個檔案，所以重新計時。
     const watchSlow = () => setTimeout(() => {
