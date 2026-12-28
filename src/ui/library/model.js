@@ -15,6 +15,22 @@ export const FOLDER_COLORS = [
 ]
 const DEFAULT_FOLDER_COLOR = '#9a9a9f'
 
+const CONTENT_LABELS = {
+  pdf: 'PDF', image: '圖片', text: '文字框', highlighter: '螢光筆', line: '虛線或點線', paper: 'A4 以外的紙張', other: '其他內容',
+}
+
+/** 只能看的筆記有哪些還不支援的內容。以前匯入的沒有記錄，這時是空字串。 */
+export const missingLabel = ({ unsupported = [] }) => [...new Set(unsupported.map((it) => CONTENT_LABELS[it] ?? CONTENT_LABELS.other))].join('、')
+
+/** 匯入之後 App 已經支援全部的內容，或當時沒有記下原因，值得重新讀取原檔。 */
+export const canReread = ({ readOnly, unsupported = [] }) => Boolean(readOnly) && !unsupported.some((it) => it === 'other')
+
+/** 只能看的原因，清單與編輯畫面共用。 */
+export function readOnlyReason(notebook) {
+  const missing = missingLabel(notebook)
+  return `這本筆記有網頁版還不支援的內容${missing ? `：${missing}` : '，例如 PDF、圖片或文字框'}。`
+}
+
 /** 沒有設定或不認得時是灰色。 */
 export const folderColor = (key) => FOLDER_COLORS.find((color) => color.key === key)?.css ?? DEFAULT_FOLDER_COLOR
 
@@ -108,6 +124,24 @@ export function shownNotebooks(snapshot, { section, folderId, sort, onlyDue }, n
   return shown.sort(sort === 'name' ? byName : (a, b) => b.modifiedAt - a.modifiedAt)
 }
 
+/** 全形與大小寫視為相同。 */
+const searchable = (text) => text.normalize('NFKC').toLowerCase()
+
+/**
+ * 名稱或打字的內容含有 query 的筆記與資料夾，不管目前在哪裡，不含最近刪除的。名稱符合的在前面。
+ * texts 是筆記編號 → 打字的內容。沒有輸入時是空的。
+ */
+export function searchLibrary(snapshot, query, texts = new Map()) {
+  const wanted = searchable(query.trim())
+  if (!wanted) return { folders: [], notebooks: [] }
+  const matches = (text) => searchable(text).includes(wanted)
+  const recent = snapshot.active.sort((a, b) => b.modifiedAt - a.modifiedAt), named = recent.filter((it) => matches(it.name))
+  return {
+    folders: snapshot.folders.filter((it) => matches(it.name)).sort(byName),
+    notebooks: [...named, ...recent.filter((it) => !named.includes(it) && matches(texts.get(it.id) ?? ''))],
+  }
+}
+
 const startOfDay = (millis) => new Date(millis).setHours(0, 0, 0, 0)
 /** 以日期計算，昨晚到今早也算一天。 */
 export const daysBetween = (from, to) => Math.max(0, Math.round((startOfDay(to) - startOfDay(from)) / 86_400_000))
@@ -197,6 +231,17 @@ const REASONS = {
   damaged: '檔案不完整或已經損毀。現有的筆記沒有受到影響。',
   newer: '檔案由較新版本的 InkNote 產生，請先更新。',
   quota: '儲存空間不足。',
+  goodnotes: '不是 Goodnotes 的檔案，或裡面有不認得的內容。可以改在 Goodnotes 匯出 PDF，再到筆記的「更多」選「插入 PDF…」。',
+}
+
+/** 匯入 Goodnotes 之後要告訴使用者的話，見 goodnotes/convert.js。沒有差別時是空字串。 */
+export function goodnotesReport(lost, { pencil = 0, width = 0 }) {
+  const missing = Object.entries(lost).map(([what, count]) => `${what} ${count} 個`)
+  return [
+    ...(missing.length > 0 ? [`沒有轉換：${missing.join('、')}。`] : []),
+    ...(pencil > 0 ? [`${pencil} 筆鉛筆變成實心的線。`] : []),
+    ...(width > 0 ? [`${width} 筆的粗細變化比較平緩。`] : []),
+  ].join('')
 }
 
 /** 失敗的原因，寫給使用者看。 */

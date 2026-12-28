@@ -64,6 +64,8 @@ export const SYMBOLS = Object.keys(SYMBOL_INFO);
 /** 本體在主軸上的起點，左側引線接到這裡。 */
 export const bodyStart = (symbol) => SYMBOL_INFO[symbol][1];
 
+export const bodyEnd = (symbol) => SYMBOL_INFO[symbol][2];
+
 /** 顯示給使用者的名稱，邏輯閘會標出輸入數。 */
 export const symbolLabel = (symbol, inputs = defaultInputs(symbol)) =>
   gateLabel(symbol, SYMBOL_INFO[symbol][0], inputs);

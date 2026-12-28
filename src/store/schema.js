@@ -18,6 +18,21 @@ export const MIGRATIONS = [
     db.createObjectStore('originals', { keyPath: 'notebookId' });
     tx.objectStore('meta').put({ key: 'nextId', value: 1 });
   },
+  // 第 2 版：頁面可以有 paper { width, height }，沒有時是直向的 A4。只提高版本，讓還開著的舊畫面不能再存檔或匯出，
+  // 否則紙張大小會消失。
+  () => {},
+  // 第 3 版：頁面上的圖片，與它們使用的檔案。
+  (db) => {
+    db.createObjectStore('objects', { keyPath: ['pageId', 'id'] }).createIndex('pageId', 'pageId');
+    // { id, kind:'image', mimeType, width, height, createdAt, storedAt, bytes:Uint8Array }。storedAt 是放進這個資料庫的時間，
+    // 用來清除沒有物件使用的檔案；createdAt 跟著筆記檔走。
+    db.createObjectStore('files', { keyPath: 'id' }).createIndex('storedAt', 'storedAt');
+  },
+  // 第 4 版：頁面範本 { id, name, createdAt, bytes:Uint8Array }，bytes 是只有一頁的 .inknote。
+  (db) => { db.createObjectStore('templates', { keyPath: 'id' }); },
+  // 第 5 版：頁面可以有 pdf { fileId, pdfPage, place? }（見 core/paper.js），物件可以是 kind:'pdf' 並有 pdfPage，
+  // files 可以是 { kind:'pdf', name, pageCount, … }。只提高版本，讓還開著的舊畫面不能再存檔，否則底圖會消失。
+  () => {},
 ];
 
 export function migrate(db, tx, oldVersion, migrations = MIGRATIONS) {

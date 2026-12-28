@@ -124,7 +124,7 @@ class LeadPin {
   }
 }
 
-/** 本體的大小，不含引線。直線則是全長。 */
+/** 本體的大小，不含引線。直線則是全長，直角是整個圖形。 */
 function bodySize(lines, terminals) {
   const key = (line, isEnd) => line * 2 + (isEnd ? 1 : 0);
   const tips = new Set(terminals.filter((it) => it.isLead).map((it) => key(it.line, it.isEnd)));
@@ -137,7 +137,8 @@ function bodySize(lines, terminals) {
               !(j === 0 && tips.has(key(i, false))) && !(j === line.length - 1 && tips.has(key(i, true))),
           ),
         );
-  return longerSide(boundsOf(body));
+  // 直角扣掉兩端後只剩轉角一點，沒有大小可言。
+  return longerSide(boundsOf(body.length > 1 ? body : lines.flat()));
 }
 
 // ---- 可以接的位置 ----

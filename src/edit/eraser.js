@@ -3,6 +3,7 @@
 import { settingsFor } from '../core/pens.js';
 import { decodeErasures, encodeErasures } from '../format/erasures.js';
 import { decodeInputs } from '../format/strokeInput.js';
+import { PatternLayout } from './pattern-layout.js';
 import { lerpAt } from './slice.js';
 
 /** 橡皮擦的邊緣碰進筆跡這個比例的半寬就切斷。留一點餘裕，只是剛好相切時不算碰到。 */
@@ -28,7 +29,7 @@ const range = (start, end) => ({ start: Math.fround(start), end: Math.fround(end
 /** 碰到的整筆筆跡的編號。已經擦掉的部分不算碰到。 */
 export function wholeErase(strokes, from, to, radius) {
   const ids = [];
-  forEachCut(strokes, from, to, radius, (stroke) => ids.push(stroke.id));
+  forEachCut(strokes, from, to, radius, (stroke) => ids.push(stroke.id), true);
   return ids;
 }
 
@@ -49,10 +50,18 @@ export function partialErase(strokes, from, to, radius) {
   return changed;
 }
 
-/** 切掉擦除區間之後，要各自重畫的每一段。不含舊格式的擦除路徑。資料損毀時丟出錯誤。 */
+/** 切掉擦除區間之後，沒有擦到的每一段。不含舊格式的擦除路徑。資料損毀時丟出錯誤。 */
 export function keptRanges(stroke) {
   const { size, erasures } = targets.get(stroke) ?? measure(stroke);
   return kept(erasures.ranges, size - 1);
+}
+
+/** 要各自重畫的每一段 { start, end, isSolid }。isSolid 是短線被擦掉一部分後剩下的，要用實線畫。 */
+export function drawnPieces(stroke) {
+  const pieces = keptRanges(stroke), pattern = settingsFor(stroke.penName, stroke.penVersion)?.pattern;
+  if (!pattern) return pieces;
+  const layout = new PatternLayout(decodeInputs(stroke.inputs), pattern, stroke.widthMicrometers / 100);
+  return pieces.flatMap((piece) => layout.piecesOf(piece));
 }
 
 /** 先算好外框。頁面載入後在空檔呼叫，第一次擦除才不會停頓。 */
@@ -60,14 +69,15 @@ export function prepareErasing(strokes) {
   for (const stroke of strokes) targetOf(stroke);
 }
 
-function forEachCut(strokes, from, to, radius, action) {
+/** countsGaps：只碰到虛線的空白時也算碰到。擦除整筆時使用。 */
+function forEachCut(strokes, from, to, radius, action, countsGaps = false) {
   const sweep = createSweep(from, to, radius);
   for (const stroke of strokes) {
     const target = targetOf(stroke);
     if (!target || !overlaps(target.box, sweep.bounds)) continue;
     // 碰到時才留下輸入點，寫滿的頁面才不會多佔好幾 MB 的記憶體。
-    target.cutter ??= new StrokeCutter(decodeInputs(stroke.inputs), target.halfWidth, target.erasures.paths);
-    const ranges = target.cutter.cut(target.erasures.ranges, sweep);
+    target.cutter ??= new StrokeCutter(decodeInputs(stroke.inputs), target.halfWidth, target.erasures.paths, settingsFor(stroke.penName, stroke.penVersion).pattern);
+    const ranges = target.cutter.cut(target.erasures.ranges, sweep, countsGaps);
     if (ranges) action(stroke, target, ranges);
   }
 }
@@ -186,13 +196,16 @@ export class StrokeCutter {
   #halfWidth;
   #paths;
   #hidden = null;
+  /** 虛線或點線的排列，實線為 null。 */
+  #layout;
 
-  constructor(raw, halfWidth, paths = []) {
+  constructor(raw, halfWidth, paths = [], pattern = null) {
     this.#x = raw.x;
     this.#y = raw.y;
     this.#last = raw.x.length - 1;
     this.#halfWidth = halfWidth;
     this.#paths = paths;
+    this.#layout = pattern ? new PatternLayout(raw, pattern, halfWidth * 2) : null;
   }
 
   kept(ranges) {
@@ -201,13 +214,24 @@ export class StrokeCutter {
 
   /** 切掉 ranges 之後，是否已經什麼都看不見。 */
   isGone(ranges) {
-    return this.#visible(ranges).length === 0;
+    return this.#visible(ranges).every((it) => this.#isBlank(it));
+  }
+
+  /** 要畫的每一段，虛線與點線的間隔和沒有切開時相同。 */
+  drawn(ranges) {
+    return this.#layout ? this.kept(ranges).flatMap((it) => this.#layout.piecesOf(it)) : this.kept(ranges);
+  }
+
+  /** 只剩下虛線的空白，什麼都看不見。 */
+  #isBlank(piece) {
+    return this.#layout !== null && this.#layout.piecesOf(piece).length === 0;
   }
 
   /** 已經切掉 ranges 的筆跡再被 sweep 擦過之後的區間。沒有碰到看得見的部分時為 null。 */
-  cut(ranges, sweep) {
+  cut(ranges, sweep, countsGaps = false) {
     // 先看有沒有碰到，大多數的筆跡到這裡就結束。
-    const reached = this.#reachedBy(sweep, sweep.radius + this.#halfWidth * REACH_IN_HALF_WIDTHS);
+    const reached = this.#reachedBy(sweep, sweep.radius + this.#halfWidth * REACH_IN_HALF_WIDTHS)
+      .filter((it) => countsGaps || !this.#layout || this.#layout.touchesInk(it));
     if (reached.length === 0) return null;
     const before = this.#visible(ranges);
     // 橡皮擦很大時，同一次擦除會反覆經過已經擦光的筆跡。
@@ -218,7 +242,7 @@ export class StrokeCutter {
     // 只清除這一步產生的碎段。使用者本來就寫的點與短筆畫沒有被擦到，不可消失。
     const minPiece = max(MIN_PIECE, this.#halfWidth);
     const isKnown = (piece) => before.some((it) => it.start === piece.start && it.end === piece.end);
-    return mergedWith(merged, after.filter((it) => !isKnown(it) && this.#extentOf(it) < minPiece));
+    return mergedWith(merged, after.filter((it) => !isKnown(it) && (this.#extentOf(it) < minPiece || this.#isBlank(it))));
   }
 
   #visible(ranges) {

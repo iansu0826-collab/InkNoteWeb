@@ -5,6 +5,7 @@ import {
   dot, getDistance, getDistanceSquared, intersection, isAt, lineTerminals, minBy, minus,
   perpendicular, plus, regularize, rotate, signedArea, snap, squareAxes, times,
 } from './geometry.js';
+import { rightAngle } from './right-angle.js';
 
 /** 可以辨識的圖形與介面顯示的名稱。 */
 export const SHAPE_NAMES = Object.freeze({
@@ -22,6 +23,8 @@ export const SHAPE_NAMES = Object.freeze({
   /** 五到八邊形。 */
   POLYGON: '多邊形',
   T_SHAPE: 'T 形',
+  /** 一筆、一個轉角的折線。 */
+  RIGHT_ANGLE: '直角',
 });
 
 /** 100% 顯示時，外框對角線小於 4 毫米不轉換。 */
@@ -80,18 +83,18 @@ const drawingOf = (lines, score, terminals = []) => ({ lines, score, terminals }
 
 /**
  * 做法：等距取樣並去掉頭尾的小鉤，先試直線；頭尾幾乎相接時，比較橢圓與三到八邊形哪個最貼近，再依夾角與邊長細分；
- * 最後試一筆畫成的 T 形。每一步都有誤差上限，沒有把握就回傳 null。
+ * 再試一筆畫成的 T 形，最後試直角。每一步都有誤差上限，沒有把握就回傳 null。
  *
  * strokes 是最近幾筆的原始點，最後一筆是正在停住的那筆，只會用到最後兩筆。zoom 是顯示比例，1 是實際尺寸。
- * 回傳的 strokeCount 是用掉最後幾筆。
+ * 回傳的 strokeCount 是用掉最後幾筆。includesRightAngle：其他圖形都不像時，是否把接近直角的折線轉成直角。
  */
-export function recognizeShape(strokes, zoom = 1) {
+export function recognizeShape(strokes, zoom = 1, includesRightAngle = false) {
   // 放大到 100% 顯示時的大小再辨識，抖動、小鉤與取樣間隔的門檻才會與螢幕上看到的一致。
   const magnification = MIN_SHAPE_SIZE / minShapeSize(zoom);
   const recent = strokes.slice(-2);
-  if (magnification === 1) return recognizeMagnified(recent);
+  if (magnification === 1) return recognizeMagnified(recent, includesRightAngle);
   const magnified = recent.map((stroke) => stroke.map((p) => times(p, magnification)));
-  const found = recognizeMagnified(magnified);
+  const found = recognizeMagnified(magnified, includesRightAngle);
   return found && shrunkBy(found, magnification);
 }
 
@@ -105,7 +108,7 @@ function shrunkBy(shape, magnification) {
   return { ...shape, drawing };
 }
 
-function recognizeMagnified(strokes) {
+function recognizeMagnified(strokes, includesRightAngle) {
   const raw = strokes.length > 0 ? ShapePath.from(strokes.at(-1)) : null;
   if (!raw) return null;
   const slack = slackFor(raw.diagonal);
@@ -122,7 +125,9 @@ function recognizeMagnified(strokes) {
   const closed = closedShape([path, raw], slack);
   if (closed) return closed;
   const drawing = oneStrokeT(path, slack) ?? oneStrokeT(path.reversed(), slack);
-  return drawing && recognized('T_SHAPE', drawing);
+  if (drawing) return recognized('T_SHAPE', drawing);
+  const corner = includesRightAngle ? rightAngle(path, fitLine, slackFor) : null;
+  return corner && recognized('RIGHT_ANGLE', corner);
 }
 
 /** 去掉起筆與停筆時的小鉤。 */

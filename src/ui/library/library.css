@@ -117,6 +117,7 @@
 .library-main { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; }
 .library-bar { display: flex; align-items: center; flex: none; min-height: 60px; padding: 8px 16px 0 8px; }
 .bar-menu { display: none; }
+.search-input { flex: 1; min-width: 0; min-height: var(--tap); font-size: 16px; }
 .crumbs { display: flex; align-items: center; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
 .crumb {
   flex: none;

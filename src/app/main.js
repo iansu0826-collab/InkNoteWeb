@@ -59,6 +59,8 @@ async function confirmDiscard(error) {
 
 async function start() {
   const [store, engine] = await Promise.all([openStore({ indexedDB, now: Date.now }), loadEngine()]);
+  // 清掉已經沒有使用的圖片，失敗不影響使用。
+  store.collectFiles().catch((error) => console.warn('沒有清除不用的圖片', error));
 
   async function exportArchive(id) {
     const { name, revision } = await store.notebook(id);
@@ -75,8 +77,27 @@ async function start() {
     });
   }
 
+  /** Goodnotes 的另外有 report，是要告訴使用者的話。 */
   async function importArchive(file, folderId) {
-    await store.importArchive(await readArchive(file), folderId, file);
+    if (/\.goodnotes$/i.test(file.name)) {
+      const [{ convertGoodnotes }, { inspectPdf }, { goodnotesReport }] = await Promise.all([
+        import('../goodnotes/convert.js'), import('../pdf/read.js'), import('../ui/library/model.js'),
+      ]);
+      const { parsed, lost, notes } = await convertGoodnotes(file, { name: file.name.replace(/\.[^.]*$/, ''), countPages: async (bytes) => (await inspectPdf(bytes)).length });
+      return { ...await store.importArchive(parsed, folderId, null), report: goodnotesReport(lost, notes) };
+    }
+    return store.importArchive(await readArchive(file), folderId, file);
+  }
+
+  /** 正在別的畫面打開時不換掉內容，回傳 null。 */
+  async function rereadOriginal(id) {
+    const lock = await locks.claim(id, { onAsked() {}, onTaken() {} });
+    if (!lock) return null;
+    try {
+      return await store.rereadOriginal(id, readArchive);
+    } finally {
+      lock.release();
+    }
   }
 
   async function show(mount) {
@@ -98,7 +119,7 @@ async function start() {
   const showLibrary = () => show(async () => {
     screen?.destroy();
     host.replaceChildren();
-    return mountLibrary(host, { store, engine, onOpen: showEditor, onImport: importArchive, onExport: exportArchive, storageStatus });
+    return mountLibrary(host, { store, engine, onOpen: showEditor, onImport: importArchive, onReread: rereadOriginal, onExport: exportArchive, storageStatus });
   });
 
   const showEditor = (notebookId) => show(async () => {

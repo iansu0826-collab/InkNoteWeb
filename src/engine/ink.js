@@ -3,7 +3,7 @@ import createInk from '../vendor/ink-engine.js';
 import { brushSettings, settingsFor } from '../core/pens.js';
 import { decodeInputs, encodeInputs } from '../format/strokeInput.js';
 import { decodeErasures } from '../format/erasures.js';
-import { keptRanges } from '../edit/eraser.js';
+import { drawnPieces } from '../edit/eraser.js';
 import { sliceRaw } from '../edit/slice.js';
 
 const FLOATS_PER_INPUT = 6; // x、y、毫秒、筆壓、傾斜、方向；沒有時為 -1
@@ -23,10 +23,16 @@ export async function loadEngine() {
   let brushKey = null;
   function useBrush(settings) {
     const values = [settings.widthMm, settings.variation, settings.softness, settings.smoothing, settings.taper];
-    const key = values.join();
+    const key = `${values}|${settings.pattern ?? ''}`;
     if (key === brushKey) return;
     brushKey = null;
-    check(m._ink_set_brush(...values));
+    if (settings.pattern) {
+      const [dash, gap, spacing] = settings.pattern, period = dash + gap;
+      // 界線放在兩個圓點的正中間，週期往前移半個間隔，計算誤差才不會影響結果。點線的每一點都看得見。
+      check(dash === 1
+        ? m._ink_set_patterned_brush(...values, period, 0, 0, 0)
+        : m._ink_set_patterned_brush(...values, spacing, (dash - 1 + spacing) / period, -spacing / 2, period - spacing / 2));
+    } else check(m._ink_set_brush(...values));
     brushKey = key;
   }
 
@@ -82,7 +88,8 @@ export async function loadEngine() {
       const isCut = stroke.erasures && decodeErasures(stroke.erasures).ranges.length > 0;
       if (!isCut) return { outlines: wholeShape(stroke.inputs, null, settings), problem: null };
       const raw = decodeInputs(stroke.inputs);
-      const outlines = keptRanges(stroke).flatMap(({ start, end }) => batch(sliceRaw(raw, start, end), settings));
+      const outlines = drawnPieces(stroke).flatMap(({ start, end, isSolid }) =>
+        batch(sliceRaw(raw, start, end), isSolid ? { ...settings, pattern: undefined } : settings));
       return { outlines, problem: null };
     } catch (error) {
       return { outlines: null, problem: 'damaged', error };

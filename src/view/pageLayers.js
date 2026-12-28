@@ -1,4 +1,6 @@
 // 圖塊在網頁上的樣子：一頁一個元素，裡面是縮圖、舊比例與目前比例的圖塊。
+import { paperOf } from '../core/paper.js';
+import { paintBackground, paintObjects } from '../engine/images.js';
 import { paintPattern, paintStrokes } from '../engine/paint.js';
 import { pagePixels } from './geometry.js';
 import { PageTiles } from './tiles.js';
@@ -17,11 +19,14 @@ export function newCanvas(width, height, options) {
 const usePageUnits = (ctx, scale, x, y) => ctx.setTransform(scale, 0, 0, scale, -x, -y);
 
 /**
- * entry 是 PageView 的一頁，提供 shown（要顯示的筆跡）與 page.style。
- * pool 提供 createCanvas、releaseCanvas、boundsOf。
+ * entry 是 PageView 的一頁，提供 shown（要顯示的筆跡）、shownObjects、page 與 detail（見 paintBackground）。
+ * pool 提供 createCanvas、releaseCanvas、boundsOf、imageOf。
  */
 export class PageLayers {
+  #entry;
+
   constructor(parent, entry, pool, engine, scale) {
+    this.#entry = entry;
     this.element = document.createElement('div');
     Object.assign(this.element.style, {
       position: 'absolute', left: 0, top: 0, overflow: 'hidden', background: '#fff', transformOrigin: '0 0', willChange: 'transform',
@@ -37,6 +42,7 @@ export class PageLayers {
       releaseCanvas: pool.releaseCanvas,
       boundsOf: pool.boundsOf,
       strokes: () => entry.shown,
+      paper: () => paperOf(entry.page),
       createLayer: (name) => this.#createLayer(name),
       paint(canvas, scale, x, y, area, strokes) {
         const ctx = canvas.getContext('2d');
@@ -48,7 +54,9 @@ export class PageLayers {
         ctx.fillStyle = '#fff';
         ctx.fillRect(area.left, area.top, area.right - area.left, area.bottom - area.top);
         usePageUnits(ctx, scale, x, y);
-        paintPattern(ctx, entry.page.style, scale);
+        paintBackground(ctx, entry.page, pool.imageOf, entry.detail);
+        paintPattern(ctx, entry.page.style, scale, paperOf(entry.page));
+        paintObjects(ctx, entry.shownObjects, pool.imageOf);
         paintStrokes(ctx, strokes, engine);
         ctx.restore();
       },
@@ -77,7 +85,7 @@ export class PageLayers {
   }
 
   #fit(scale) {
-    const { right, bottom } = pagePixels(scale);
+    const { right, bottom } = pagePixels(scale, paperOf(this.#entry.page));
     Object.assign(this.element.style, { width: `${right}px`, height: `${bottom}px` });
   }
 

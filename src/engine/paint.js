@@ -1,6 +1,7 @@
 // 畫出筆跡與底紋。畫面與縮圖共用，不可另寫一份。
-import { PAGE_WIDTH, PAGE_HEIGHT } from '../core/units.js';
-import { cssColor } from '../core/pens.js';
+import { A4, paperOf } from '../core/paper.js';
+import { cssColor, shownColor, splitLayers } from '../core/pens.js';
+import { paintBackground, paintObjects } from './images.js';
 import { decodeErasures } from '../format/erasures.js';
 import {
   DOT_COLOR, DOT_DIAMETER, LINE_COLOR, LINE_WIDTH, MIN_DOT_PIXELS, MIN_LINE_PIXELS, pagePattern, visibleMarks,
@@ -85,24 +86,49 @@ function fillErased(ctx, outlines, color, paths) {
   layer.width = layer.height = 1;
 }
 
-/** 依序畫出筆跡，ctx 已設成頁面單位。回傳畫不出來的筆跡，要讓使用者知道，不可默默略過。 */
+/** 只有一點點超過一塊圖塊的大小就不留著，iPad 的畫布記憶體有限。 */
+const MAX_KEPT_LAYER_PIXELS = 1_000_000;
+let highlightLayer = null; // 重複使用，與 layer 分開，因為裡面可能還要擦除
+
+/** 螢光筆先彼此混色，再整層以相乘貼上，黑字才不會變淡。背景透明時就是原本的顏色。 */
+function paintHighlights(ctx, strokes, engine, omitted) {
+  const { width, height } = ctx.canvas, m = ctx.getTransform();
+  highlightLayer ??= new OffscreenCanvas(1, 1);
+  highlightLayer.width = width; highlightLayer.height = height; // 同時清空內容與狀態
+  const own = highlightLayer.getContext('2d');
+  own.setTransform(m.a, m.b, m.c, m.d, m.e, m.f);
+  paintLayer(own, strokes, engine, omitted);
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.drawImage(highlightLayer, 0, 0);
+  ctx.restore();
+  if (width * height > MAX_KEPT_LAYER_PIXELS) highlightLayer.width = highlightLayer.height = 1;
+}
+
+/** 畫出筆跡，螢光筆在最下面，ctx 已設成頁面單位。回傳畫不出來的筆跡，要讓使用者知道，不可默默略過。 */
 export function paintStrokes(ctx, strokes, engine) {
-  const omitted = [];
+  const omitted = [], { highlights, pens } = splitLayers(strokes);
+  if (highlights.length) paintHighlights(ctx, highlights, engine, omitted);
+  paintLayer(ctx, pens, engine, omitted);
+  return omitted;
+}
+
+function paintLayer(ctx, strokes, engine, omitted) {
   ctx.save();
   for (const stroke of strokes) {
     const outlines = engine.outlines(stroke);
     if (!outlines) { omitted.push(stroke); continue; }
     const paths = stroke.erasures ? decodeErasures(stroke.erasures).paths : [];
-    if (paths.length) fillErased(ctx, outlines, stroke.color, paths);
-    else fill(ctx, outlines, stroke.color);
+    if (paths.length) fillErased(ctx, outlines, shownColor(stroke), paths);
+    else fill(ctx, outlines, shownColor(stroke));
   }
   ctx.restore();
-  return omitted;
 }
 
-/** 畫一張 A4 的底紋，不含紙張。scale 是一個頁面單位等於幾個實際像素，用來決定最小粗細。只畫 ctx 看得見的部分。 */
-export function paintPattern(ctx, style, scale) {
-  const pattern = pagePattern(style, PAGE_WIDTH, PAGE_HEIGHT);
+/** 畫一張紙的底紋，不含紙張。scale 是一個頁面單位等於幾個實際像素，用來決定最小粗細。只畫 ctx 看得見的部分。 */
+export function paintPattern(ctx, style, scale, paper = A4) {
+  const pattern = pagePattern(style, paper.width, paper.height);
   if (!pattern.xs.length) return;
   const isDots = style === 'dots';
   const thickness = isDots ? Math.max(DOT_DIAMETER, MIN_DOT_PIXELS / scale) : Math.max(LINE_WIDTH, MIN_LINE_PIXELS / scale);
@@ -132,13 +158,23 @@ export function paintPattern(ctx, style, scale) {
   ctx.restore();
 }
 
-/** 畫一頁的底紋與筆跡，不含紙張。超出紙張的筆跡不會出現。回傳值與 paintStrokes 相同。 */
-export function paintPage(ctx, page, strokes, engine, scale) {
-  paintPattern(ctx, page.style, scale);
+/** 畫一頁的底圖 PDF、底紋、圖片與筆跡，不含紙張。超出紙張的不會出現。imageOf 見 paintObjects。回傳值與 paintStrokes 相同。 */
+export function paintPage(ctx, page, strokes, engine, scale, objects = [], imageOf = null) {
+  const paper = paperOf(page);
+  if (page.pdf) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, paper.width, paper.height);
+    ctx.clip();
+    paintBackground(ctx, page, imageOf);
+    ctx.restore();
+  }
+  paintPattern(ctx, page.style, scale, paper);
   ctx.save();
   ctx.beginPath();
-  ctx.rect(0, 0, PAGE_WIDTH, PAGE_HEIGHT);
+  ctx.rect(0, 0, paper.width, paper.height);
   ctx.clip();
+  paintObjects(ctx, objects, imageOf);
   const omitted = paintStrokes(ctx, strokes, engine);
   ctx.restore();
   return omitted;

@@ -1,20 +1,21 @@
 /** 所有的筆記與資料夾。判斷都在 model.js。 */
-import { hideToast, openMenu, toast } from '../dialog.js'
+import { hideToast, openDialog, openMenu, toast } from '../dialog.js'
 import {
   askColor, askName, askTarget, confirm, confirmForever, explainReadOnly, explainStorage,
 } from './dialogs.js'
 import { h, icon, onLongPress } from './dom.js'
 import {
-  LibrarySnapshot, dateLabel, exportState, folderColor, folderSummary, newNotebookName, pageLabel, reasonOf,
-  shownNotebooks, storageState, topNotice,
+  LibrarySnapshot, canReread, dateLabel, exportState, folderColor, folderSummary, missingLabel, newNotebookName, pageLabel, reasonOf,
+  searchLibrary, shownNotebooks, storageState, topNotice,
 } from './model.js'
 import { loadPreferences, loadView, savePreferences, saveView } from './preferences.js'
 import { Thumbnails } from './thumbnails.js'
+import { decodeText } from '../../edit/text.js'
 
 /** 很快完成的不顯示進度，畫面才不會閃爍。 */
 const BUSY_DELAY_MILLIS = 300
 /** 只限定副檔名的話，iPad 會把不認得的檔案變成不能選。 */
-const ARCHIVE_TYPES = '.inknote,application/zip,application/octet-stream'
+const ARCHIVE_TYPES = '.inknote,.goodnotes,application/zip,application/octet-stream'
 /** 橫向而且夠寬時側邊欄把清單往右推，其他時候蓋在清單上。 */
 const WIDE = '(min-width: 840px) and (orientation: landscape)'
 
@@ -23,13 +24,14 @@ const WIDE = '(min-width: 840px) and (orientation: landscape)'
  * @param {object} options
  * @param options.store
  * @param {(notebookId: number) => any} options.onOpen
- * @param {(file: File, folderId: number|null) => Promise<any>} options.onImport
+ * @param {(file: File, folderId: number|null) => Promise<Notebook & {report?: string}>} options.onImport
+ * @param {(notebookId: number) => Promise<Notebook|null>} options.onReread 重新讀取原檔。正在別的畫面打開時為 null。
  * @param {(notebookId: number) => Promise<any>} options.onExport
  * @param {object | (() => Promise<object>)} [options.storageStatus] 給函式時，回到畫面會重新查詢。
  * @param [options.engine] 有給才畫第一頁的縮圖，可以是 Promise。
  * @returns {{destroy(): void}}
  */
-export function mountLibrary(host, { store, onOpen, onImport, onExport, storageStatus, engine }) {
+export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport, storageStatus, engine }) {
   const preferences = loadPreferences()
   const view = loadView()
   const thumbnails = engine ? new Thumbnails(store, engine) : null
@@ -48,6 +50,8 @@ export function mountLibrary(host, { store, onOpen, onImport, onExport, storageS
   let busyTimer = 0
   let queue = Promise.resolve()
   let lastPlace = null
+  /** 搜尋途中才有：{ input, texts }。輸入欄位不可重建，否則注音選字會中斷。 */
+  let search = null
   const exporting = new Set()
 
   const sidebar = h('nav', { class: 'library-sidebar', 'aria-label': '側邊欄' })
@@ -188,10 +192,14 @@ export function mountLibrary(host, { store, onOpen, onImport, onExport, storageS
     picker.value = ''
     if (!files.length) return
     const failures = []
+    const reports = []
+    let viewOnly = 0
     await change('筆記沒有匯入', async () => {
       for (const file of files) {
         try {
-          await onImport(file, folderId)
+          const { name, readOnly, report } = await onImport(file, folderId)
+          if (readOnly) viewOnly++
+          if (report !== undefined) reports.push([name, report])
         } catch (error) {
           console.error('筆記沒有匯入', error)
           failures.push(`「${file.name}」沒有匯入，${reasonOf(error)}`)
@@ -201,7 +209,16 @@ export function mountLibrary(host, { store, onOpen, onImport, onExport, storageS
     if (failures.length) message = failures.join('\n')
     render()
     const done = files.length - failures.length
-    if (done && !signal.aborted) toast(`已匯入 ${done} 本筆記`)
+    if (done && !signal.aborted) toast(`已匯入 ${done} 本筆記${viewOnly ? `，其中 ${viewOnly} 本只能看` : ''}`)
+    if (reports.length && !signal.aborted) {
+      await openDialog({
+        title: '已從 Goodnotes 匯入',
+        body: h('div', {}, ...reports.map(([name, text]) => h('p', { text: `「${name}」：${text || '全部的內容都已轉換。'}` })),
+          h('p', { text: '請逐頁核對，也不要刪除 Goodnotes 裡的原檔。' })),
+        actions: [{ label: '知道了', kind: 'primary' }],
+        signal,
+      })
+    }
   }
 
   /** 不排進佇列：分享畫面可能開很久，而且要在點擊的當下呼叫。 */
@@ -224,6 +241,13 @@ export function mountLibrary(host, { store, onOpen, onImport, onExport, storageS
   async function renameNotebook({ id, name: initial }) {
     const name = await askName({ title: '重新命名', initial, action: '更改' }, signal)
     if (name !== undefined && name !== initial) change('名稱沒有更改', () => store.renameNotebook(id, name))
+  }
+
+  async function rereadNotebook({ id }) {
+    let updated
+    if (!(await change('沒有重新讀取', async () => { updated = await onReread(id) })) || signal.aborted) return
+    if (!updated) toast('請先關閉這本筆記的其他畫面')
+    else toast(updated.readOnly ? `仍然只能看：${missingLabel(updated)}` : '現在可以編輯了')
   }
 
   async function moveNotebook({ id, name, folderId }) {
@@ -270,6 +294,7 @@ export function mountLibrary(host, { store, onOpen, onImport, onExport, storageS
   // ---- 換地方 ----
 
   function show(section, { folderId = view.folderId, onlyDue = false } = {}) {
+    search = null
     Object.assign(view, { section, folderId, onlyDue })
     isOverlayOpen = false
     // 目前的資料夾在側邊欄一定要看得到。
@@ -322,7 +347,8 @@ export function mountLibrary(host, { store, onOpen, onImport, onExport, storageS
     ['匯出備份…', () => exportNotebook(notebook)],
     ['重新命名…', () => renameNotebook(notebook)],
     ['移動到…', () => moveNotebook(notebook)],
-    ...(notebook.readOnly ? [['為什麼只能看？', () => explainReadOnly(signal)]] : []),
+    ...(notebook.readOnly ? [['為什麼只能看？', () => explainReadOnly(notebook, signal)]] : []),
+    ...(canReread(notebook) ? [['重新讀取原檔', () => rereadNotebook(notebook)]] : []),
     null,
     ['刪除', () => trashNotebook(notebook), DANGER],
   ]
@@ -349,7 +375,7 @@ export function mountLibrary(host, { store, onOpen, onImport, onExport, storageS
     }
     return [
       ...(view.section === 'folders' ? [['新增資料夾…', createFolder]] : []),
-      ['匯入筆記檔…', () => picker.click()],
+      ['匯入筆記檔或 Goodnotes…', () => picker.click()],
       null,
       ['依最近修改排序', sort('modified'), { checked: preferences.sort === 'modified' }],
       ['依名稱排序', sort('name'), { checked: preferences.sort === 'name' }],
@@ -383,7 +409,7 @@ export function mountLibrary(host, { store, onOpen, onImport, onExport, storageS
     renderNotice()
     renderList()
     renderWarnings()
-    createButton.hidden = !snapshot || view.section === 'trash'
+    createButton.hidden = !snapshot || search !== null || view.section === 'trash'
     sidebar.inert = !isPushed && !isOverlayOpen
     rail.inert = isPushed || isOverlayOpen
     main.inert = isOverlayOpen
@@ -486,7 +512,32 @@ export function mountLibrary(host, { store, onOpen, onImport, onExport, storageS
     )
   }
 
+  function openSearch() {
+    const input = h('input', {
+      type: 'search', class: 'search-input', 'aria-label': '搜尋名稱與打字的內容', placeholder: '搜尋名稱與打字的內容',
+      autocomplete: 'off', enterkeyhint: 'search', 'data-key': 'search-input', on: { input: renderList },
+    })
+    const opened = search = { input, texts: new Map() }
+    render()
+    input.focus()
+    store.texts().then((rows) => {
+      for (const { notebookId, text } of rows) {
+        try { opened.texts.set(notebookId, `${opened.texts.get(notebookId) ?? ''}\n${decodeText(text).text}`) } catch { /* 讀不懂的不能搜尋 */ }
+      }
+      if (search === opened) renderList()
+    }).catch((error) => console.warn('打字的內容無法搜尋', error))
+  }
+
+  function closeSearch() {
+    search = null
+    render()
+  }
+
   function renderBar() {
+    if (search) {
+      if (!bar.contains(search.input)) bar.replaceChildren(iconButton('back', '離開搜尋', 'search-back', closeSearch), search.input)
+      return
+    }
     const crumbs = h('nav', { class: 'crumbs', 'aria-label': '目前位置' })
     const places =
       view.section === 'folders'
@@ -506,7 +557,7 @@ export function mountLibrary(host, { store, onOpen, onImport, onExport, storageS
       h('span', { class: 'bar-menu' }, iconButton('menu', '展開側邊欄', 'bar-menu', toggleSidebar)),
       crumbs,
       ...(hasMore
-        ? [iconButton('more', '更多', 'more', (event) => choose(event.currentTarget, moreMenu()), { 'aria-haspopup': 'menu' })]
+        ? [iconButton('search', '搜尋', 'search', openSearch), iconButton('more', '更多', 'more', (event) => choose(event.currentTarget, moreMenu()), { 'aria-haspopup': 'menu' })]
         : []),
     )
     // 層數很多時要看得到目前這一層。
@@ -518,7 +569,7 @@ export function mountLibrary(host, { store, onOpen, onImport, onExport, storageS
 
   function renderNotice() {
     notice.replaceChildren()
-    if (!snapshot || view.section === 'trash') return
+    if (!snapshot || search || view.section === 'trash') return
     if (view.section === 'all' && view.onlyDue) {
       notice.append(
         h('div', { class: 'notice-card' },
@@ -620,8 +671,8 @@ export function mountLibrary(host, { store, onOpen, onImport, onExport, storageS
     thumbnails?.reset()
     if (!snapshot) return
     const now = Date.now()
-    const folders = view.section === 'folders' ? snapshot.foldersIn(currentFolderId()) : []
-    const notebooks = shown()
+    const { folders, notebooks } = search ? searchLibrary(snapshot, search.input.value, search.texts)
+      : { folders: view.section === 'folders' ? snapshot.foldersIn(currentFolderId()) : [], notebooks: shown() }
     const parts = []
     if (view.section === 'trash' && notebooks.length) {
       parts.push(h('p', { class: 'list-note', text: '這裡的筆記會一直保留，直到永久刪除。' }))
@@ -635,6 +686,7 @@ export function mountLibrary(host, { store, onOpen, onImport, onExport, storageS
   }
 
   function emptyText() {
+    if (search) return search.input.value.trim() ? '找不到符合的筆記。手寫的字不能搜尋。' : ''
     if (view.section === 'trash') return '沒有刪除的筆記。'
     if (view.section === 'all' && view.onlyDue) return '都匯出好了。'
     if (view.section === 'folders' && path().length) return '這個資料夾是空的。'
@@ -662,9 +714,10 @@ export function mountLibrary(host, { store, onOpen, onImport, onExport, storageS
   // ---- 開始 ----
 
   const onKey = (event) => {
-    if (event.key !== 'Escape' || !isOverlayOpen || document.querySelector('dialog[open]')) return
+    if (event.key !== 'Escape' || event.isComposing || !(isOverlayOpen || search) || document.querySelector('dialog[open]')) return
     event.preventDefault()
-    showOverlay(false)
+    if (isOverlayOpen) showOverlay(false)
+    else closeSearch()
   }
   const onVisible = () => {
     if (document.visibilityState !== 'visible') return

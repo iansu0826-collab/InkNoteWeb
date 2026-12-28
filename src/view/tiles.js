@@ -1,4 +1,5 @@
 // 一頁的圖塊：每塊只重畫碰到的部分。畫布與圖層由外部提供，所以這裡不碰 DOM。
+import { isHighlighter, splitLayers } from '../core/pens.js';
 import { TILE_SIZE, hasTile, inflate, intersect, overlaps, pagePixels, tilesIn, union } from './geometry.js';
 
 /** 平滑邊緣會超出筆跡的外框不到 1 像素。 */
@@ -20,10 +21,11 @@ export class PixelBudget {
  *   createCanvas(width, height, isUrgent)：沒有空間時為 null；isUrgent 代表現在就看得到，可以先釋放別的。
  *   releaseCanvas(canvas)
  *   createLayer(name)：'base'、'old'、'current'，回傳 { add(canvas, x, y), resize(canvas, width, height), setScale(k), setName(name), remove() }
- *   paint(canvas, scale, x, y, area, strokes)：清成白紙並畫出底紋與筆跡。area 是畫布上的整數像素範圍。
+ *   paint(canvas, scale, x, y, area, strokes)：清成白紙並畫出底紋、圖片與筆跡。area 是畫布上的整數像素範圍。
  *   paintMore(canvas, scale, x, y, strokes)：在現有內容上加畫。
  *   boundsOf(stroke)：筆跡的外框，頁面單位。畫不出來時為 null，還沒算好時為 undefined。
  *   strokes()：這一頁目前要顯示的筆跡。
+ *   paper()：紙張大小，省略時是 A4。改變時要換一個新的 PageTiles。
  */
 export class PageTiles {
   #host;
@@ -39,6 +41,9 @@ export class PageTiles {
     this.#host = host;
     this.#current = this.#newSet(scale);
   }
+
+  /** 一頁在這個比例下的像素大小。 */
+  #pixels(scale) { return pagePixels(scale, this.#host.paper?.()); }
 
   get scale() { return this.#current.scale; }
   get hasOld() { return this.#old !== null; }
@@ -119,7 +124,7 @@ export class PageTiles {
       tile.dirty = null;
       return true;
     }
-    const page = pagePixels(scale), x = column * TILE_SIZE, y = row * TILE_SIZE;
+    const page = this.#pixels(scale), x = column * TILE_SIZE, y = row * TILE_SIZE;
     const width = Math.min(TILE_SIZE, page.right - x), height = Math.min(TILE_SIZE, page.bottom - y);
     if (width <= 0 || height <= 0) return true;
     const canvas = this.#host.createCanvas(width, height, isUrgent);
@@ -146,6 +151,16 @@ export class PageTiles {
     const bounds = this.#host.boundsOf(stroke);
     if (!bounds) return;
     const { scale, tiles } = this.#current, touched = this.#tilesOf(bounds);
+    if (isHighlighter(stroke)) {
+      // 要畫在字的下面，所以碰到的地方整個重畫。
+      this.invalidate(bounds);
+      for (let row = Math.max(touched.top, visible.top); row < Math.min(touched.bottom, visible.bottom); row++) {
+        for (let column = Math.max(touched.left, visible.left); column < Math.min(touched.right, visible.right); column++) {
+          if (this.draw({ column, row }, true) && !isComplete) tiles.get(`${column},${row}`).dirty = this.#whole(scale);
+        }
+      }
+      return;
+    }
     for (let row = touched.top; row < touched.bottom; row++) {
       for (let column = touched.left; column < touched.right; column++) {
         const key = `${column},${row}`, tile = tiles.get(key);
@@ -172,14 +187,14 @@ export class PageTiles {
   }
 
   #whole(scale) {
-    const { right, bottom } = pagePixels(scale);
+    const { right, bottom } = this.#pixels(scale);
     return { left: 0, top: 0, right: right / scale, bottom: bottom / scale };
   }
 
   #tilesOf(bounds) {
     const { scale } = this;
     const area = { left: bounds.left * scale, top: bounds.top * scale, right: bounds.right * scale, bottom: bounds.bottom * scale };
-    return tilesIn(inflate(area, EDGE_MARGIN), { left: 0, top: 0, ...pagePixels(scale) });
+    return tilesIn(inflate(area, EDGE_MARGIN), { left: 0, top: 0, ...this.#pixels(scale) });
   }
 
   #paint(tile, scale, area) {
@@ -209,7 +224,7 @@ export class PageTiles {
   #restartBase() { if (this.#baseJob) this.#baseJob.next = -1; }
 
   #fitBase() {
-    const { right, bottom } = pagePixels(this.scale);
+    const { right, bottom } = this.#pixels(this.scale);
     if (this.#base) this.#baseLayer.resize(this.#base.canvas, right, bottom);
   }
 
@@ -225,14 +240,15 @@ export class PageTiles {
       }
     }
     // 要畫的很多時另外畫一張，畫完才換上，途中仍顯示舊的。
-    const { right: width, bottom: height } = pagePixels(BASE_SCALE);
+    const { right: width, bottom: height } = this.#pixels(BASE_SCALE);
     if (!this.#baseJob) {
       const canvas = this.#host.createCanvas(width, height, false);
       // 沒有空間時寧可沒有縮圖，也不留下過時的。
       if (!canvas) { this.releaseBase(); return false; }
       this.#baseJob = { canvas, next: -1 };
     }
-    const job = this.#baseJob, strokes = this.#host.strokes();
+    // 分批加畫，所以螢光筆要先畫完。
+    const job = this.#baseJob, { highlights, pens } = splitLayers(this.#host.strokes()), strokes = [...highlights, ...pens];
     if (job.next < 0) {
       this.#host.paint(job.canvas, BASE_SCALE, 0, 0, { left: 0, top: 0, right: width, bottom: height }, []);
       job.next = 0;

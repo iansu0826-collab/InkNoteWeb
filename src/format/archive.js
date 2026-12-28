@@ -1,3 +1,5 @@
+import { A4, isPaper, samePaper } from '../core/paper.js';
+import { decodeText as decodeTextBox } from '../edit/text.js';
 import { concat, openZip, writeZip } from './zip.js';
 
 // 另存檔案 .inknote，完整的格式說明在三星版的 ArchiveFormat.kt。已經發布，不可修改，只能新增版本。
@@ -5,7 +7,8 @@ import { concat, openZip, writeZip } from './zip.js';
 // ZIP 裡依序是 inknote.json、pages/1.strokes…、pdfs/1.pdf…、images/1.image…，沒有其他項目。
 // 每頁依繪製順序是每一筆的長度與資料，最後是前面所有位元組的 SHA-256。整數都是 big endian。
 //
-// 能讀第 1 到 5 版。PDF、圖片與文字框只檢查是否完整，內容不讀出，所以有這些的筆記只能看，也不能從這裡寫出。
+// 能讀第 1 到 10 版。能不能編輯看內容，不看版本：有 UNSUPPORTED 的任何一項就只能看，也不能從這裡寫出，否則那些內容會消失。
+// 支援新的內容後，先前只能看的筆記再從原檔重新讀取（ui/library/model.js 的 canReread）。
 
 const APP_NAME = 'InkNote';
 const VERSION_PLAIN = 1;
@@ -13,6 +16,12 @@ const VERSION_OBJECTS = 2;
 const VERSION_PDF_OBJECTS = 3;
 const VERSION_TURNED = 4;
 const VERSION_TEXT = 5;
+// 第 6、7、9 版只是多了筆刷，欄位與第 5 版相同。
+const VERSION_HIGHLIGHTER = 6;
+const VERSION_PATTERNS = 7;
+const VERSION_SAMSUNG_STYLES = 8;
+const VERSION_OPACITY = 9;
+const VERSION_PAPERS = 10;
 const MANIFEST_ENTRY = 'inknote.json';
 
 const HAS_PRESSURE = 1;
@@ -26,7 +35,15 @@ const MAX_STROKE_BYTES = 16 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 32 * 1024 * 1024;
 const MAX_TEXT_CHARS = 500_000;
 
-const UNSUPPORTED = ['pdf', 'image', 'text', 'other'];
+/**
+ * 還不能編輯的內容，存在資料庫裡，名稱不可修改。
+ * 前三種本身可以編輯，但整本還有其他不支援的內容時不讀出來，所以也要標示。
+ */
+export const UNSUPPORTED = ['pdf', 'image', 'text', 'other'];
+/** 舊版的三星 App 不認得這些筆刷，所以要提高版本。 */
+const PATTERNED_PENS = ['gel-pen-dashed', 'gel-pen-dotted', 'gel-pen-shape-dashed', 'gel-pen-shape-dotted'];
+const SAMSUNG_STYLES = ['samsung-ruled', 'samsung-grid'];
+const sorted = (found) => UNSUPPORTED.filter((it) => found.has(it));
 const FLOATS = [
   'centerX', 'centerY', 'width', 'height', 'radians', 'cropLeft', 'cropTop', 'cropRight', 'cropBottom',
 ];
@@ -88,6 +105,10 @@ function floatOf(bits) {
   return view.getFloat32(0);
 }
 
+function isReadableText(text) {
+  try { decodeTextBox(text); return true; } catch { return false; }
+}
+
 function checkObject(item, version, images, pdfs) {
   string(item.kind);
   // 只檢查是不是整數，三星版的前後順序可能超出能精確表示的範圍。
@@ -104,6 +125,16 @@ function checkObject(item, version, images, pdfs) {
   if (version >= VERSION_TEXT && has(item, 'text')) {
     check(string(item.text).length <= MAX_TEXT_CHARS, '文字框的內容太長');
   }
+  // 沒有檔案的圖片與其他種類還不能編輯，為 null。
+  const isPdf = item.kind === 'pdf' && version >= VERSION_PDF_OBJECTS && has(item, 'pdf') && !has(item, 'image') && !has(item, 'text');
+  const isText = item.kind === 'text' && version >= VERSION_TEXT && !has(item, 'image') && !has(item, 'pdf') && isReadableText(item.text);
+  const isImage = item.kind === 'image' && has(item, 'image') && !has(item, 'pdf') && !has(item, 'text');
+  const isPlain = (isText || isImage || isPdf)
+    && Number.isSafeInteger(item.createdAt) && values.cropRight > values.cropLeft && values.cropBottom > values.cropTop;
+  return isPlain ? {
+    ...(isText ? { kind: 'text', text: item.text } : isPdf ? { kind: 'pdf', pdf: item.pdf, pdfPage: item.pdfPage } : { kind: 'image', image: item.image }), x: values.centerX, y: values.centerY, width: values.width, height: values.height, radians: values.radians,
+    crop: { left: values.cropLeft, top: values.cropTop, right: values.cropRight, bottom: values.cropBottom }, order: 0, createdAt: item.createdAt,
+  } : null;
 }
 
 function checkFile(file) {
@@ -113,11 +144,26 @@ function checkFile(file) {
   check(Number.isInteger(file.createdAt), '檔案的時間不正確');
 }
 
+/** 紙張大小與底圖位置 { paper, place }，直向的 A4 與沒有指定的是 null。都必須成組出現。 */
+function parsePaper(page) {
+  const hasAny = (...names) => names.some((name) => has(page, name));
+  let place = null;
+  if (hasAny('pdfScale', 'pdfLeft', 'pdfTop')) {
+    const [scale, left, top] = [page.pdfScale, page.pdfLeft, page.pdfTop].map(floatOf);
+    check([scale, left, top].every(Number.isFinite) && scale > 0, '底圖的位置不正確');
+    place = { scale, left, top };
+  }
+  if (!hasAny('paperWidth', 'paperHeight')) return { place };
+  const paper = { width: page.paperWidth, height: page.paperHeight };
+  check(isPaper(paper), '紙張的大小不正確');
+  return { place, paper: samePaper(paper, A4) ? null : paper };
+}
+
 function parseManifest(bytes) {
   const json = JSON.parse(decodeText(bytes));
   check(json.app === APP_NAME, '不是 InkNote 的檔案');
   const version = int(json.formatVersion);
-  if (version > VERSION_TEXT) throw new ArchiveError('newer');
+  if (version > VERSION_PAPERS) throw new ArchiveError('newer');
   check(version >= VERSION_PLAIN, `不存在的格式版本 ${version}`);
   const hasObjects = version >= VERSION_OBJECTS;
 
@@ -138,19 +184,22 @@ function parseManifest(bytes) {
     check(!has(page, 'pdf') || within(page.pdf, pdfs), '頁面指定的 PDF 不存在');
     if (has(page, 'pdfPage')) int(page.pdfPage);
     const objects = hasObjects ? list(page.objects) : [];
-    for (const item of objects) checkObject(item, version, images, pdfs);
-    const found = new Set(objects.map((it) => (UNSUPPORTED.includes(it.kind) ? it.kind : 'other')));
-    if (has(page, 'pdf') || has(page, 'pdfPage')) found.add('pdf');
+    const items = objects.map((item) => checkObject(item, version, images, pdfs));
+    const found = new Set(objects.filter((_, i) => !items[i]).map((it) => (UNSUPPORTED.includes(it.kind) ? it.kind : 'other')));
+    const { paper = null, place = null } = version >= VERSION_PAPERS ? parsePaper(page) : {};
+    const hasPdf = has(page, 'pdf') && has(page, 'pdfPage') && page.pdfPage >= 0;
+    // 三星版也不會寫出這種檔案。照樣能寫出來的話，少掉的部分使用者不會知道。
+    if (!hasPdf && (has(page, 'pdf') || has(page, 'pdfPage') || place)) found.add('other');
     return {
       style: string(page.style),
       createdAt: long(page.createdAt),
       strokeCount: page.strokes,
-      unsupported: UNSUPPORTED.filter((it) => found.has(it)),
+      ...(paper && { paper }),
+      ...(hasPdf && { pdf: { pdf: page.pdf, pdfPage: page.pdfPage, ...(place && { place }) } }),
+      ...(items.some(Boolean) && { objects: items.filter(Boolean).map((it, order) => ({ ...it, order })) }),
+      unsupported: sorted(found),
     };
   });
-  const all = new Set(pages.flatMap((it) => it.unsupported));
-  if (pdfs.length) all.add('pdf');
-  if (images.length) all.add('image');
   check(string(json.uid).trim() !== '', '沒有識別碼');
   return {
     formatVersion: version,
@@ -162,7 +211,6 @@ function parseManifest(bytes) {
     pages,
     pdfs,
     images,
-    unsupported: UNSUPPORTED.filter((it) => all.has(it)),
   };
 }
 
@@ -312,41 +360,104 @@ async function read(blob) {
   for (const { strokeCount, ...page } of manifest.pages) {
     const bytes = await zip.read(entry++, budget);
     budget -= bytes.length;
-    pages.push({ ...page, strokes: await decodePage(bytes, strokeCount, manifest.formatVersion >= VERSION_TURNED) });
+    const strokes = await decodePage(bytes, strokeCount, manifest.formatVersion >= VERSION_TURNED);
+    pages.push({ ...page, strokes });
   }
+  const all = new Set(pages.flatMap((it) => it.unsupported));
+  if (all.size) {
+    if (images.length) all.add('image');
+    if (pdfs.length) all.add('pdf');
+    for (const page of pages) {
+      for (const kind of [...(page.objects ?? []).map((it) => it.kind), ...(page.pdf ? ['pdf'] : [])]) { all.add(kind); page.unsupported = sorted(new Set([...page.unsupported, kind])); }
+      delete page.objects;
+      delete page.pdf;
+    }
+  }
+  const contents = { images: [], pdfs: [] };
   for (const file of [...pdfs, ...images]) {
     const bytes = await zip.read(entry, file.bytes);
     check(bytes.length === file.bytes && toHex(await digest(bytes)) === file.sha256, `${names[entry]} 損毀`);
     entry++;
+    // 整本可以編輯時才需要檔案的內容。
+    if (all.size) continue;
+    if (images.includes(file)) contents.images.push({ mimeType: file.mimeType, width: file.width, height: file.height, createdAt: long(file.createdAt), bytes });
+    else contents.pdfs.push({ name: file.name, pageCount: file.pageCount, createdAt: long(file.createdAt), bytes });
   }
-  return { ...manifest, pages };
+  return { ...manifest, pages, unsupported: sorted(all), ...(contents.pdfs.length > 0 && { pdfs: contents.pdfs }), ...(contents.images.length > 0 && { images: contents.images }) };
 }
 
-/** 沒有旋轉過的筆跡時寫成第 1 版，三星版的舊版 App 也能還原。formatVersion 不使用。 */
+function pdfJson({ pdf, pdfPage, place }, pdfs) {
+  check(within(pdf, pdfs) && int(pdfPage) >= 0 && (!place || place.scale > 0), '底圖不正確');
+  return { pdf, pdfPage, ...(place && { pdfScale: bitsOf(place.scale), pdfLeft: bitsOf(place.left), pdfTop: bitsOf(place.top) }) };
+}
+
+const bitsOf = (value) => {
+  const view = new DataView(new ArrayBuffer(4));
+  view.setFloat32(0, value);
+  check(Number.isFinite(view.getFloat32(0)), '圖片的位置不正確');
+  return view.getInt32(0);
+};
+
+function objectJson(it, zOrder, images, pdfs) {
+  const isText = it.kind === 'text', isPdf = it.kind === 'pdf';
+  check(isText ? isReadableText(it.text) && it.text.length <= MAX_TEXT_CHARS
+    : isPdf ? within(it.pdf, pdfs) && int(it.pdfPage) >= 0 : it.kind === 'image' && within(it.image, images), '不支援的物件');
+  check(it.width > 0 && it.height > 0, '物件的大小不正確');
+  const values = [it.x, it.y, it.width, it.height, it.radians, it.crop.left, it.crop.top, it.crop.right, it.crop.bottom];
+  return { kind: it.kind, ...(isText ? { text: it.text } : isPdf ? { pdf: it.pdf, pdfPage: it.pdfPage } : { image: it.image }), zOrder, ...Object.fromEntries(FLOATS.map((name, i) => [name, bitsOf(values[i])])), createdAt: long(it.createdAt) };
+}
+
+/** 寫成剛好需要的最低版本，三星版的舊版 App 也能還原。規則與三星版相同。formatVersion 不使用。 */
 export async function writeArchive(parsed) {
   check(
     !parsed.unsupported?.length && parsed.pages.every((it) => !it.unsupported?.length),
     '含有不支援的內容，只能匯出原檔',
   );
   const isTurned = parsed.pages.some((page) => page.strokes.some((it) => Math.fround(it.radians ?? 0) !== 0));
+  const hasPen = (name) => parsed.pages.some((page) => page.strokes.some((it) => it.penName === name));
+  const hasSamsungStyle = parsed.pages.some((page) => SAMSUNG_STYLES.includes(page.style));
+  const papers = parsed.pages.map((page) => (page.paper && !samePaper(page.paper, A4) ? page.paper : null));
+  check(papers.every((it) => it === null || isPaper(it)), '紙張的大小不正確');
+  const hasKind = (kind) => parsed.pages.some((page) => page.objects?.some((it) => it.kind === kind));
+  const version = papers.some(Boolean) || parsed.pages.some((page) => page.pdf?.place) ? VERSION_PAPERS
+    : hasPen('highlighter-opacity') ? VERSION_OPACITY
+    : hasSamsungStyle ? VERSION_SAMSUNG_STYLES
+    : PATTERNED_PENS.some(hasPen) ? VERSION_PATTERNS
+    : hasPen('highlighter') ? VERSION_HIGHLIGHTER
+    : hasKind('text') ? VERSION_TEXT
+    : isTurned ? VERSION_TURNED
+    : hasKind('pdf') ? VERSION_PDF_OBJECTS
+    : parsed.pages.some((page) => page.objects?.length) ? VERSION_OBJECTS : VERSION_PLAIN;
+  const images = parsed.images ?? [], pdfs = parsed.pdfs ?? [];
+  const hasObjects = version >= VERSION_OBJECTS;
   check(string(parsed.uid).trim() !== '', '沒有識別碼');
+  const listed = await Promise.all(images.map(async ({ mimeType, width, height, createdAt, bytes }) => {
+    check(int(width) > 0 && int(height) > 0 && bytes instanceof Uint8Array, '圖片的大小不正確');
+    return { mimeType: string(mimeType), width, height, createdAt: long(createdAt), bytes: bytes.length, sha256: toHex(await digest(bytes)) };
+  }));
+  const listedPdfs = await Promise.all(pdfs.map(async ({ name, pageCount, createdAt, bytes }) => {
+    check(bytes instanceof Uint8Array, 'PDF 的內容不正確');
+    return { name: string(name), pageCount: int(pageCount), createdAt: long(createdAt), bytes: bytes.length, sha256: toHex(await digest(bytes)) };
+  }));
   const manifest = new TextEncoder().encode(
     JSON.stringify({
       app: APP_NAME,
-      formatVersion: isTurned ? VERSION_TURNED : VERSION_PLAIN,
+      formatVersion: version,
       uid: parsed.uid,
       name: string(parsed.name),
       revision: long(parsed.revision),
       createdAt: long(parsed.createdAt),
       modifiedAt: long(parsed.modifiedAt),
-      pages: parsed.pages.map((page) => ({
+      pages: parsed.pages.map((page, i) => ({
         style: string(page.style),
         createdAt: long(page.createdAt),
         strokes: page.strokes.length,
-        ...(isTurned && { objects: [] }),
+        ...(page.pdf && pdfJson(page.pdf, pdfs)),
+        ...(hasObjects && { objects: (page.objects ?? []).map((it, order) => objectJson(it, order, images, pdfs)) }),
+        ...(papers[i] && { paperWidth: papers[i].width, paperHeight: papers[i].height }),
       })),
-      pdfs: [],
-      ...(isTurned && { images: [] }),
+      pdfs: listedPdfs,
+      ...(hasObjects && { images: listed }),
     }),
   );
   check(manifest.length <= MAX_MANIFEST_BYTES, '頁面太多');
@@ -357,6 +468,8 @@ export async function writeArchive(parsed) {
       const body = concat(page.strokes.map(encodeStroke));
       yield { name: pageEntry(index), bytes: concat([body, await digest(body)]) };
     }
+    for (const [index, { bytes }] of pdfs.entries()) yield { name: pdfEntry(index), bytes };
+    for (const [index, { bytes }] of images.entries()) yield { name: imageEntry(index), bytes };
   }
   return writeZip(entries(), 'application/octet-stream');
 }

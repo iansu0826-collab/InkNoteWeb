@@ -1,5 +1,7 @@
 /** 清單上的第一頁縮圖。看得到的才畫，一次一張，畫好的留著重複使用。 */
-import { PAGE_WIDTH } from '../../core/units.js'
+import { paperOf } from '../../core/paper.js'
+import { splitLayers } from '../../core/pens.js'
+import { inDrawingOrder } from '../../edit/objects.js'
 import { h } from './dom.js'
 
 const SIZE = 400
@@ -91,24 +93,33 @@ export class Thumbnails {
     }
     remember(notebook.id)
     try {
-      const [{ paintPattern, paintStrokes }, engine, [page]] = await Promise.all([
+      const [{ paintPattern, paintStrokes }, { loadImages, paintBackground, paintObjects, releasePdfs }, engine, [page]] = await Promise.all([
         import('../../engine/paint.js'),
+        import('../../engine/images.js'),
         this.engine,
         this.store.pages(notebook.id),
       ])
       if (!page) return
-      const strokes = await this.store.strokes(page.id)
+      const [strokes, objects] = await Promise.all([this.store.strokes(page.id), this.store.objects(page.id)])
+      const images = await loadImages([page.pdf, ...inDrawingOrder(objects)], (id) => this.store.file(id), SIZE * SIZE * 2)
       if (!this.#isAlive) return
       const canvas = h('canvas', { width: SIZE, height: SIZE, 'aria-hidden': 'true' })
       const context = canvas.getContext('2d')
-      const scale = SIZE / PAGE_WIDTH
+      const paper = paperOf(page), scale = SIZE / paper.width
       context.fillStyle = '#fff'
       context.fillRect(0, 0, SIZE, SIZE)
       // 只顯示最上面的一塊正方形。
       context.scale(scale, scale)
-      paintPattern(context, page.style, scale)
+      paintBackground(context, page, images.imageOf)
+      paintPattern(context, page.style, scale, paper)
+      paintObjects(context, inDrawingOrder(objects), images.imageOf)
+      images.close()
+      // 清單上每一本都是不同的檔案，不必留著。
+      if (page.pdf) releasePdfs()
       let startedAt = performance.now()
-      for (const stroke of strokes) {
+      // 一筆一筆畫，所以螢光筆要先畫，才會在字的下面。
+      const { highlights, pens } = splitLayers(strokes)
+      for (const stroke of [...highlights, ...pens]) {
         paintStrokes(context, [stroke], engine)
         if (performance.now() - startedAt < SLICE_MILLIS) continue
         await pause()

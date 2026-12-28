@@ -1,14 +1,17 @@
 import { prepareChanges, planChanges } from './apply.js';
 import { Connection, result } from './connection.js';
+import { archivedFiles, archivedObject, archivedPdf, fileIdsIn, inDrawingOrder } from '../edit/objects.js';
 import { StoreError } from './errors.js';
-import { byPosition, cleanName, pageRow, strokeOf, strokeRow } from './rows.js';
+import { byPosition, cleanName, fileRow, objectRow, pageRow, paperField, strokeOf, strokeRow } from './rows.js';
 
 export { StoreError } from './errors.js';
 
 /** 每次開啟領走的編號數量。沒用完的不會再使用，編號的上限足夠開啟五億次。 */
 const ID_BLOCK = 2 ** 24;
 const CHANNEL = 'inknote-library';
-const CONTENT = ['notebooks', 'pages', 'strokes'];
+const CONTENT = ['notebooks', 'pages', 'strokes', 'objects'];
+/** 沒有物件使用的檔案，至少放這麼久才清除：別的畫面可能剛放進檔案，還沒寫入物件，或還能復原。 */
+const KEPT_FILE_MILLIS = 24 * 60 * 60 * 1000;
 
 /** 記住最近幾次 apply，重試時才認得出已經寫入過。要多於重試期間其他分頁可能寫入的次數。 */
 const MAX_RECENT = 32;
@@ -155,10 +158,7 @@ class Store {
       ]);
       if (!notebook) return;
       if (notebook.deletedAt === null) throw new StoreError('invalid', '只能永久刪除最近刪除中的筆記');
-      const strokes = table('strokes');
-      const keys = await Promise.all(pageIds.map((pageId) => result(strokes.index('pageId').getAllKeys(pageId))));
-      keys.flat().forEach((key) => strokes.delete(key));
-      pageIds.forEach((pageId) => table('pages').delete(pageId));
+      await deleteContents(table, pageIds);
       table('originals').delete(id);
       table('notebooks').delete(id);
     });
@@ -233,6 +233,64 @@ class Store {
     );
   }
 
+  /** 頁面上的圖片，依編號。 */
+  objects(pageId) {
+    return this.#read(['objects'], async (table) =>
+      (await result(table('objects').index('pageId').getAll(pageId))).map(strokeOf),
+    );
+  }
+
+  /** 頁面範本，依名稱。 */
+  templates() {
+    return this.#read(['templates'], async (table) => (await result(table('templates').getAll())).sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant')));
+  }
+
+  async addTemplate({ name, bytes }) {
+    const row = { name: cleanName(name), createdAt: this.#now(), bytes: new Uint8Array(bytes) };
+    return this.#create(1, ['templates'], async (table, id) => { table('templates').put({ id, ...row }); return id; });
+  }
+
+  deleteTemplate(id) {
+    return this.#queue(() => this.#connection.run(['templates'], 'readwrite', async (table) => { table('templates').delete(id); }));
+  }
+
+  /** 所有文字框的內容，搜尋用：[{ notebookId, text }]，text 是存檔的字串。 */
+  texts() {
+    return this.#read(['objects', 'pages'], async (table) => {
+      const [objects, pages] = await Promise.all([result(table('objects').getAll()), result(table('pages').getAll())]);
+      const owners = new Map(pages.map((page) => [page.id, page.notebookId]));
+      return objects.filter((it) => it.kind === 'text').map((it) => ({ notebookId: owners.get(it.pageId), text: it.text }));
+    });
+  }
+
+  /** 先放進檔案，物件才能引用。回傳編號。file 是 { kind:'image', mimeType, width, height, bytes } 或 { kind:'pdf', mimeType, name, pageCount, bytes }。 */
+  async addFile(file) {
+    const row = fileRow(file, 1, this.#now());
+    return this.#create(1, ['files'], async (table, id) => {
+      table('files').put({ ...row, id });
+      return id;
+    });
+  }
+
+  /** 找不到時為 null。 */
+  file(id) {
+    return this.#read(['files'], async (table) => (await result(table('files').get(id))) ?? null);
+  }
+
+  /** 清除沒有任何物件或頁面使用的檔案。 */
+  collectFiles() {
+    const before = this.#now() - KEPT_FILE_MILLIS;
+    return this.#queue(() => this.#connection.run(['files', 'objects', 'pages'], 'readwrite', async (table) => {
+      const [old, objects, pages] = await Promise.all([
+        result(table('files').index('storedAt').getAllKeys(IDBKeyRange.upperBound(before))),
+        result(table('objects').getAll()),
+        result(table('pages').getAll()),
+      ]);
+      const used = new Set([...objects, ...pages.map((it) => it.pdf)].map((it) => it?.fileId));
+      old.filter((id) => !used.has(id)).forEach((id) => table('files').delete(id));
+    }));
+  }
+
   reserveIds(count) {
     this.#requireOpen();
     if (!Number.isSafeInteger(count) || count < 0) throw new StoreError('invalid', `不正確的數量：${count}`);
@@ -251,7 +309,7 @@ class Store {
     const time = this.#now();
     const prepared = prepareChanges(changes, time);
     const maxId = prepared.reduce(
-      (max, { pageId, added = [] }) => added.reduce((most, row) => Math.max(most, row.id), Math.max(max, pageId)),
+      (max, { pageId, added = [], addedObjects = [] }) => [...added, ...addedObjects].reduce((most, row) => Math.max(most, row.id), Math.max(max, pageId)),
       0,
     );
     const token = crypto.randomUUID();
@@ -271,15 +329,15 @@ class Store {
       const known = new Set(pages.map((page) => page.id));
       const foreign = [...new Set(prepared.map((it) => it.pageId))].filter((id) => !known.has(id));
       const deleted = [...new Set(prepared.filter((it) => it.type === 'deletePage').map((it) => it.pageId))];
-      const [others, keys] = await Promise.all([
-        Promise.all(foreign.map((id) => result(table('pages').get(id)))),
-        Promise.all(deleted.map((id) => result(table('strokes').index('pageId').getAllKeys(id)))),
+      const keysOf = (store) => Promise.all(deleted.map((id) => result(table(store).index('pageId').getAllKeys(id))));
+      const [others, keys, objectKeys] = await Promise.all([
+        Promise.all(foreign.map((id) => result(table('pages').get(id)))), keysOf('strokes'), keysOf('objects'),
       ]);
       if (others.some(Boolean)) throw new StoreError('invalid', '頁面屬於另一本筆記');
 
-      const strokeIds = new Map(deleted.map((id, index) => [id, keys[index].map((key) => key[1])]));
+      const idsOf = (all) => new Map(deleted.map((id, index) => [id, all[index].map((key) => key[1])]));
       const blankId = this.#nextId < this.#endId ? this.#nextId : null;
-      const plan = planChanges(prepared, notebookId, pages, strokeIds, { now: time, blankId });
+      const plan = planChanges(prepared, notebookId, pages, idsOf(keys), { now: time, blankId, objectIds: idsOf(objectKeys) });
       if (!plan.touched) return notebook;
       if (plan.pages.some((page) => page.id === blankId)) this.#nextId++;
       for (const { store, key, value } of plan.writes) {
@@ -321,14 +379,16 @@ class Store {
   // ---- 匯入與匯出 ----
 
   async importArchive(parsed, folderId, originalBlob) {
-    const readOnly = parsed.unsupported.length > 0 || parsed.pages.some((page) => page.unsupported?.length > 0);
+    const unsupported = unsupportedIn(parsed);
+    const readOnly = unsupported.length > 0;
     if (readOnly && !originalBlob) throw new StoreError('invalid', '沒有原檔，無法匯入只能檢視的筆記');
     // 讀成位元組再存。Safari 存 Blob 時可能只記住來源檔案，之後就讀不到。
     const original = readOnly ? { bytes: await originalBlob.arrayBuffer(), type: originalBlob.type } : null;
     const newUid = crypto.randomUUID();
-    const contents = parsed.pages.length > 0 ? parsed.pages : [{ style: 'blank', createdAt: parsed.createdAt, strokes: [] }];
-    const count = 1 + contents.length + contents.reduce((sum, page) => sum + page.strokes.length, 0);
-    return this.#create(count, [...CONTENT, 'folders', 'originals'], async (table, id) => {
+    const contents = contentsOf(parsed);
+    const files = filesOf(parsed), time = this.#now();
+    const count = 1 + idsNeeded(contents, files);
+    return this.#create(count, [...CONTENT, 'folders', 'originals', 'files'], async (table, id) => {
       const [notebooks, folder] = await Promise.all([
         result(table('notebooks').getAll()),
         folderId == null ? null : result(table('folders').get(folderId)),
@@ -346,21 +406,47 @@ class Store {
         createdAt: parsed.createdAt,
         modifiedAt: parsed.modifiedAt,
         readOnly,
+        ...(readOnly && { unsupported }),
       });
-      let strokeId = id + 1 + contents.length;
-      contents.forEach((page, position) => {
-        const pageId = id + 1 + position;
-        table('pages').put(pageRow(page, id, position, pageId));
-        page.strokes.forEach((stroke) => table('strokes').put(strokeRow(stroke, pageId, strokeId++)));
-      });
+      putContents(table, id, contents, files, id + 1, time);
       if (original) table('originals').put({ notebookId: id, ...original });
       table('notebooks').put(notebook);
       return notebook;
     });
   }
 
+  /**
+   * 以目前的程式重新讀取只能看的筆記的原檔。App 更新後支援了更多內容時，就能改成可以編輯。
+   * 只能看的筆記沒有自己的修改，所以換掉頁面與筆跡不會遺失內容。原檔繼續保留。
+   *
+   * @param read readArchive。
+   */
+  async rereadOriginal(id, read) {
+    const { original } = await this.exportSource(id);
+    if (!original) throw new StoreError('invalid', '這本筆記不是只能看');
+    const parsed = await read(original);
+    const unsupported = unsupportedIn(parsed);
+    const contents = contentsOf(parsed), files = filesOf(parsed), time = this.#now();
+    return this.#create(idsNeeded(contents, files), [...CONTENT, 'originals', 'files'], async (table, firstId) => {
+      const [notebook, isDone, pageIds] = await Promise.all([
+        result(table('notebooks').get(id)),
+        result(table('pages').get(firstId)),
+        result(table('pages').index('notebookId').getAllKeys(id)),
+      ]);
+      if (!notebook) throw new StoreError('missing', '這本筆記已經刪除');
+      // 上一次其實已經寫入，或別的分頁先完成了。
+      if (isDone || !notebook.readOnly) return notebook;
+      await deleteContents(table, pageIds);
+      putContents(table, id, contents, files, firstId, time);
+      const { unsupported: _, ...rest } = notebook;
+      const updated = { ...rest, readOnly: unsupported.length > 0, lastPageId: null, ...(unsupported.length > 0 && { unsupported }) };
+      table('notebooks').put(updated);
+      return updated;
+    }, id);
+  }
+
   exportSource(id) {
-    return this.#read([...CONTENT, 'originals'], async (table) => {
+    return this.#read([...CONTENT, 'originals', 'files'], async (table) => {
       const [notebook, original, pages] = await Promise.all([
         result(table('notebooks').get(id)),
         result(table('originals').get(id)),
@@ -373,7 +459,14 @@ class Store {
       }
       pages.sort(byPosition);
       const index = table('strokes').index('pageId');
-      const strokes = await Promise.all(pages.map((page) => result(index.getAll(page.id))));
+      const [strokes, objects] = await Promise.all([
+        Promise.all(pages.map((page) => result(index.getAll(page.id)))),
+        Promise.all(pages.map((page) => result(table('objects').index('pageId').getAll(page.id)))),
+      ]);
+      const { imageIds, pdfIds } = fileIdsIn(pages, objects);
+      const read = (ids) => Promise.all(ids.map((fileId) => result(table('files').get(fileId))));
+      const [images, pdfs] = await Promise.all([read(imageIds), read(pdfIds)]);
+      if ([...images, ...pdfs].some((it) => !it)) throw new StoreError('missing', '找不到筆記裡的圖片或 PDF');
       const { uid, name, revision, createdAt, modifiedAt } = notebook;
       return {
         parsed: {
@@ -386,9 +479,13 @@ class Store {
           pages: pages.map((page, at) => ({
             style: page.style,
             createdAt: page.createdAt,
+            ...paperField(page.paper),
+            ...archivedPdf(page, pdfIds),
             strokes: strokes[at].map((row) => ({ ...strokeOf(row), id: 0 })),
+            ...(objects[at].length > 0 && { objects: inDrawingOrder(objects[at]).map(({ pageId: _, ...it }) => archivedObject(it, imageIds, pdfIds)) }),
             unsupported: [],
           })),
+          ...archivedFiles(images, pdfs),
           unsupported: [],
         },
       };
@@ -503,12 +600,12 @@ class Store {
   }
 
   /** 編號在交易之前決定，重試時才認得出已經寫入過。 */
-  #create(count, names, body) {
+  #create(count, names, body, notebookId) {
     return this.#queue(async () => {
       if (this.#nextId + count > this.#endId) await this.#claimIds(count);
       const id = this.#nextId;
       this.#nextId += count;
-      return this.#commit(names, names.includes('notebooks') ? id : null, (table) => body(table, id));
+      return this.#commit(names, notebookId ?? (names.includes('notebooks') ? id : null), (table) => body(table, id));
     });
   }
 
@@ -546,6 +643,41 @@ class Store {
       return updated;
     });
   }
+}
+
+/** 整本裡還不支援的內容，不重複。 */
+const unsupportedIn = (parsed) => [...new Set([...parsed.unsupported, ...parsed.pages.flatMap((page) => page.unsupported ?? [])])];
+
+/** 至少有一頁。 */
+const contentsOf = ({ pages, createdAt }) => (pages.length > 0 ? pages : [{ style: 'blank', createdAt, strokes: [] }]);
+
+/** 先是 PDF，再來是圖片。putContents 依這個順序找。 */
+const filesOf = ({ pdfs = [], images = [] }) => [
+  ...pdfs.map((it) => ({ ...it, kind: 'pdf', mimeType: 'application/pdf' })), ...images.map((it) => ({ ...it, kind: 'image' })),
+];
+
+const idsNeeded = (contents, files) => contents.reduce((sum, page) => sum + 1 + page.strokes.length + (page.objects?.length ?? 0), files.length);
+
+async function deleteContents(table, pageIds) {
+  for (const name of ['strokes', 'objects']) {
+    const keys = await Promise.all(pageIds.map((pageId) => result(table(name).index('pageId').getAllKeys(pageId))));
+    keys.flat().forEach((key) => table(name).delete(key));
+  }
+  pageIds.forEach((pageId) => table('pages').delete(pageId));
+}
+
+/** 先是所有頁面的編號，接著是檔案、筆跡與圖片。 */
+function putContents(table, notebookId, contents, files, firstId, time) {
+  const firstFile = firstId + contents.length, firstImage = firstFile + files.filter((it) => it.kind === 'pdf').length;
+  let nextId = firstFile + files.length;
+  files.forEach((file, i) => table('files').put(fileRow(file, firstFile + i, time)));
+  contents.forEach((page, position) => {
+    const pageId = firstId + position;
+    table('pages').put(pageRow(page, notebookId, position, pageId, firstFile + page.pdf?.pdf));
+    page.strokes.forEach((stroke) => table('strokes').put(strokeRow(stroke, pageId, nextId++)));
+    // 依檔案裡的順序，前後順序才不會變。
+    page.objects?.forEach((it, order) => table('objects').put(objectRow({ ...it, order }, pageId, nextId++, it.kind === 'pdf' ? firstFile + it.pdf : firstImage + it.image)));
+  });
 }
 
 const newNotebook = (fields) => ({

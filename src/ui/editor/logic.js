@@ -116,7 +116,7 @@ export class PalmGuard {
 }
 
 const EDITING_KEYS = { c: 'copy', x: 'cut', v: 'paste' }
-const TOOL_KEYS = { p: 'pen', e: 'eraser', l: 'lasso', 1: 'pen-0', 2: 'pen-1', 3: 'pen-2' }
+const TOOL_KEYS = { p: 'pen', h: 'highlighter', e: 'eraser', l: 'lasso', 1: 'pen-0', 2: 'pen-1', 3: 'pen-2' }
 
 /** 鍵盤快捷鍵代表的動作，沒有時為 null。event 是 KeyboardEvent。 */
 export function shortcutOf({ key, metaKey, ctrlKey, shiftKey, altKey, isComposing }) {
@@ -133,9 +133,10 @@ export function shortcutOf({ key, metaKey, ctrlKey, shiftKey, altKey, isComposin
 }
 
 /** 刪除頁面前的說明。 */
-export function deleteMessage(pageCount, strokeCount) {
+export function deleteMessage(pageCount, strokeCount, imageCount = 0) {
   const pages = pageCount === 1 ? '這一頁' : `這 ${pageCount} 頁`
-  const content = strokeCount > 0 ? `${pages}共 ${strokeCount} 筆筆跡會一起刪除。` : `${pages}沒有筆跡。`
+  const parts = [...(strokeCount > 0 ? [`${strokeCount} 筆筆跡`] : []), ...(imageCount > 0 ? [`${imageCount} 個圖片或文字框`] : [])]
+  const content = parts.length > 0 ? `${pages}共 ${parts.join('與 ')}會一起刪除。` : `${pages}沒有筆跡。`
   return `${content}刪除後可以按「復原」放回來，但離開這本筆記後就無法救回。`
 }
 

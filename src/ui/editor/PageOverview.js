@@ -1,5 +1,7 @@
 /** 所有頁面的縮圖，蓋住整個編輯畫面：新增、刪除、複製、移動、底紋、多選與長按拖動排序。 */
-import { PAGE_HEIGHT, PAGE_WIDTH } from '../../core/units.js'
+import { paperOf, samePaper } from '../../core/paper.js'
+import { askPaper } from './paper.js'
+import { loadImages } from '../../engine/images.js'
 import { paintPage } from '../../engine/paint.js'
 import { openDialog, openMenu, toast } from '../dialog.js'
 import { h } from '../library/dom.js'
@@ -17,7 +19,10 @@ const SETTLE_MILLIS = 200
 /** 計算輪廓多久後讓出主執行緒。 */
 const WORK_MILLIS = 8
 
-const PAGE_STYLES = [['blank', '空白'], ['ruled', '橫線'], ['grid', '方格'], ['dots', '點陣']]
+const PAGE_STYLES = [
+  ['blank', '空白'], ['ruled', '橫線'], ['grid', '方格'], ['dots', '點陣'],
+  ['samsung-ruled', '三星橫線'], ['samsung-grid', '三星方格'],
+]
 
 /** 底紋選單的項目。selected 不一致時為 null。 */
 export const styleItems = (selected) =>
@@ -59,6 +64,7 @@ export function mountOverview(host, { controller, engine, onClose }) {
     copy: button('複製', () => duplicate(selectedIds())),
     move: button('移動…', () => move(selectedIds())),
     style: button('底紋', chooseStyle),
+    paper: button('紙張…', choosePaper),
     pdf: button('匯出 PDF', () => exportPdf(controller, selectedIds())),
   }
   actions.style.setAttribute('aria-haspopup', 'menu')
@@ -101,8 +107,12 @@ export function mountOverview(host, { controller, engine, onClose }) {
   async function remove(pageIds) {
     if (pageIds.length === 0) return
     let count = 0
+    let imageCount = 0
     try {
-      for (const id of pageIds) count += (await controller.strokesOf(id)).length
+      for (const id of pageIds) {
+        count += (await controller.strokesOf(id)).length
+        imageCount += (await controller.objectsOf(id)).length
+      }
     } catch (error) {
       console.error(error)
       toast('頁面無法讀取，所以沒有刪除')
@@ -111,7 +121,7 @@ export function mountOverview(host, { controller, engine, onClose }) {
     const number = ids().indexOf(pageIds[0]) + 1
     const isConfirmed = await openDialog({
       title: pageIds.length === 1 ? `刪除第 ${number} 頁？` : `刪除選取的 ${pageIds.length} 頁？`,
-      body: h('p', { text: deleteMessage(pageIds.length, count) }),
+      body: h('p', { text: deleteMessage(pageIds.length, count, imageCount) }),
       actions: [{ label: '取消' }, { label: '刪除', kind: 'danger', value: true }],
     })
     if (!isConfirmed) return
@@ -151,6 +161,13 @@ export function mountOverview(host, { controller, engine, onClose }) {
     if (!isAlive) return
     update()
     reveal(pageIds[0])
+  }
+
+  async function choosePaper() {
+    const ids = selectedIds()
+    const papers = controller.state.pages.filter((page) => ids.includes(page.id)).map(paperOf)
+    const chosen = papers.length > 0 ? await askPaper(papers) : undefined
+    if (chosen) quiet(controller.setPagePaper(ids, chosen.paper, chosen.fit))
   }
 
   async function chooseStyle() {
@@ -243,12 +260,13 @@ export function mountOverview(host, { controller, engine, onClose }) {
 
   async function drawItem(item) {
     try {
-      const [strokes, readyEngine] = await Promise.all([controller.strokesOf(item.id), engine])
+      const [strokes, objects, readyEngine] = await Promise.all([controller.strokesOf(item.id), controller.objectsOf(item.id), engine])
       const width = Math.round(item.open.clientWidth * Math.min(window.devicePixelRatio, 2))
       const style = pageOf(item.id)?.style
       const { drawn } = item
-      const isSame = drawn && drawn.width === width && drawn.style === style &&
-        drawn.strokes.length === strokes.length && drawn.strokes.every((stroke, i) => stroke === strokes[i])
+      const isSame = drawn && drawn.width === width && drawn.style === style && samePaper(drawn.paper, paperOf(pageOf(item.id))) &&
+        drawn.strokes.length === strokes.length && drawn.strokes.every((stroke, i) => stroke === strokes[i]) &&
+        drawn.objects.length === objects.length && drawn.objects.every((object, i) => object === objects[i])
       if (isSame || width === 0) return
       // 第一次計算輪廓很花時間，分批先算好；引擎會記住結果。
       let started = performance.now()
@@ -259,17 +277,20 @@ export function mountOverview(host, { controller, engine, onClose }) {
         if (!isAlive || !item.isVisible) return
         started = performance.now()
       }
+      const images = await loadImages([pageOf(item.id)?.pdf, ...objects], (id) => controller.fileOf(id), width * width * 2)
       const page = pageOf(item.id)
-      if (!isAlive || !item.isVisible || !page) return
+      if (!isAlive || !item.isVisible || !page) { images.close(); return }
+      const paper = paperOf(page)
       item.canvas.width = width
-      item.canvas.height = Math.round((width * PAGE_HEIGHT) / PAGE_WIDTH)
+      item.canvas.height = Math.round((width * paper.height) / paper.width)
       const context = item.canvas.getContext('2d')
-      const scale = width / PAGE_WIDTH
+      const scale = width / paper.width
       context.fillStyle = '#fff'
       context.fillRect(0, 0, item.canvas.width, item.canvas.height)
       context.scale(scale, scale)
-      const omitted = paintPage(context, page, strokes, readyEngine, scale)
-      item.drawn = { width, style: page.style, strokes }
+      const omitted = paintPage(context, page, strokes, readyEngine, scale, objects, images.imageOf)
+      images.close()
+      item.drawn = { width, style: page.style, paper, strokes, objects }
       item.note.textContent = omitted?.length > 0 ? `有 ${omitted.length} 筆無法顯示` : ''
       await pause()
     } catch (error) {
@@ -475,6 +496,8 @@ export function mountOverview(host, { controller, engine, onClose }) {
       if (grid.children[index] !== item.node) grid.insertBefore(item.node, grid.children[index])
       const isCurrent = page.id === currentPageId
       const isSelected = selection.ids.has(page.id)
+      const paper = paperOf(pages[index])
+      item.open.style.aspectRatio = `${paper.width} / ${paper.height}`
       item.label.textContent = `第 ${index + 1} 頁${isCurrent ? '（目前）' : ''}`
       item.open.setAttribute('aria-label', `第 ${index + 1} 頁${isCurrent ? '，目前這一頁' : ''}`)
       if (selection.isActive) item.open.setAttribute('aria-pressed', String(isSelected))

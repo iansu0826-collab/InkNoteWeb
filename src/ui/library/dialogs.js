@@ -1,7 +1,7 @@
 /** 筆記清單的各種對話框。取消時回傳 undefined 或 false。 */
 import { openDialog } from '../dialog.js'
 import { h, icon } from './dom.js'
-import { FOLDER_COLORS, byteLabel, folderColor, isNearlyFull } from './model.js'
+import { FOLDER_COLORS, byteLabel, folderColor, isNearlyFull, readOnlyReason } from './model.js'
 
 const CANCEL = { label: '取消', kind: 'plain', value: null }
 let lastGroup = 0
@@ -104,11 +104,11 @@ export async function askTarget({ name, current, targets }, signal) {
   return (await openDialog({ title: `把「${name}」移動到`, body, actions, signal })) ? selected : undefined
 }
 
-export const explainReadOnly = (signal) =>
+export const explainReadOnly = (notebook, signal) =>
   openDialog({
     title: '為什麼只能看？',
     body: h('p', {
-      text: '這本筆記裡有網頁版還不支援的內容，例如 PDF、圖片或文字。為了不弄丟這些內容，這裡只能看，匯出時會拿到原本的檔案。要修改請用三星平板。',
+      text: `${readOnlyReason(notebook)}為了不弄丟這些內容，這裡只能看，匯出時會拿到原本的檔案。要修改請用三星平板。`,
     }),
     actions: [{ label: '知道了', kind: 'primary', value: true }],
     signal,
@@ -146,7 +146,7 @@ export function explainStorage(status, hasNotebooks, signal) {
         '在 iPad 的 Safari 打開這個網頁，點「分享」按鈕。',
         '選「加入主畫面」。如果有「以網頁 App 開啟」的選項，請保持開啟。',
         '以後都從主畫面的 InkNote 圖示打開。',
-        hasNotebooks && '在那裡用「匯入筆記檔」把剛才的檔案加進來。',
+        hasNotebooks && '在那裡用「匯入筆記檔或 Goodnotes」把剛才的檔案加進來。',
       ]
       body.append(
         h('h3', { text: '加到主畫面' }),

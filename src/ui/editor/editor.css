@@ -280,3 +280,43 @@
   user-select: text;
   -webkit-user-select: text;
 }
+
+/* ---- 紙張大小 ---- */
+.paper-dialog select { width: 100%; min-height: var(--tap); }
+.paper-sides { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.paper-sides[hidden] { display: none; }
+.paper-row { display: flex; gap: 20px; }
+.paper-row[hidden] { display: none; }
+
+/* 圖片 */
+.image-picker { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.crop-dialog { display: grid; gap: 12px; justify-items: center; }
+.crop-area { position: relative; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; padding: 0; line-height: 0; background: repeating-conic-gradient(#ddd 0 25%, #fff 0 50%) 0 0 / 16px 16px; }
+.crop-area canvas { display: block; max-width: 100%; max-height: 52vh; }
+.crop-frame { position: absolute; border: 2px solid #1a73e8; box-shadow: 0 0 0 9999px rgb(0 0 0 / 50%); box-sizing: border-box; pointer-events: none; }
+.crop-corner { position: absolute; width: 18px; height: 18px; border: 5px solid #1a73e8; box-sizing: border-box; }
+.crop-corner.is-nw { left: -2px; top: -2px; border-right: 0; border-bottom: 0; }
+.crop-corner.is-ne { right: -2px; top: -2px; border-left: 0; border-bottom: 0; }
+.crop-corner.is-se { right: -2px; bottom: -2px; border-left: 0; border-top: 0; }
+.crop-corner.is-sw { left: -2px; bottom: -2px; border-right: 0; border-top: 0; }
+
+/* 文字框 */
+.text-dialog { display: grid; gap: 12px; }
+.text-input { width: 100%; box-sizing: border-box; font: inherit; font-size: 16px; line-height: 1.5; resize: vertical; }
+.text-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.text-row select, .text-row input { min-height: var(--tap); }
+.text-row [aria-pressed='true'] { outline: 2px solid currentColor; }
+
+/* 電路符號 */
+.part-list { max-height: 50vh; overflow-y: auto; }
+.part-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; }
+
+/* 插入 PDF */
+.pdf-page { min-height: 120px; }
+.pdf-page canvas { max-width: 100%; max-height: 160px; border: 1px solid rgb(0 0 0 / 15%); }
+
+/* 取色與範本 */
+.color-dropper { position: absolute; inset: 0; z-index: 5; cursor: crosshair; touch-action: none; }
+.color-dropper p { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); margin: 0; padding: 8px 16px; border-radius: 20px; background: rgb(0 0 0 / 75%); color: #fff; pointer-events: none; }
+.template-row { display: flex; gap: 8px; }
+.template-row .button:first-child { flex: 1; }

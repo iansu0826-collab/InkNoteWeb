@@ -1,6 +1,7 @@
 // 書寫中的低延遲畫布。圈選途中的線也畫在這裡。座標是實體像素。
 import { cssColor } from '../core/pens.js';
 import { outlineBounds, traceOutlines } from '../engine/paint.js';
+import { paperOf } from '../core/paper.js';
 import { inflate, pagePixels, union } from './geometry.js';
 
 const LASSO_COLOR = '#1a73e8';
@@ -32,9 +33,9 @@ export class LiveCanvas {
   }
 
   /** transform 是下筆那一頁的換算。超出頁面的部分不顯示，與完成後相同。 */
-  start(color, transform) {
+  start(color, transform, page) {
     this.clear();
-    const { right, bottom } = pagePixels(transform.scale);
+    const { right, bottom } = pagePixels(transform.scale, paperOf(page));
     this.#pen = { color: cssColor(color), transform, paper: { left: transform.x, top: transform.y, right: transform.x + right, bottom: transform.y + bottom } };
   }
 

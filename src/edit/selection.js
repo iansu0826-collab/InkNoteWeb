@@ -1,7 +1,8 @@
 // 圈選與變換的計算（SelectionGeometry.kt、StrokeTransform.kt、InkSelection.kt、AngleLabel.kt）。
 // 除了選取框（selectionFrame、angleLabelPosition）使用畫面像素，其餘都是頁面單位。
 // 角度由 x 軸轉向 y 軸，在畫面上是順時針。
-import { PAGE_HEIGHT, PAGE_PITCH, PAGE_WIDTH, mm } from '../core/units.js';
+import { A4, PaperLayout, paperRect } from '../core/paper.js';
+import { mm } from '../core/units.js';
 import { settingsFor } from '../core/pens.js';
 import { decodeInputs, encodeInputs } from '../format/strokeInput.js';
 import { decodeErasures, encodeErasures } from '../format/erasures.js';
@@ -33,7 +34,6 @@ export const MAX_WIDTH_MICROMETERS = 10_000;
 
 /** 縮小後至少留下的長度，1 毫米。再小就很難選到。 */
 const MIN_SCALED_SIZE = 10;
-const PAPER = Object.freeze({ left: 0, top: 0, right: PAGE_WIDTH, bottom: PAGE_HEIGHT });
 
 // ---- 長方形與線段 ----
 
@@ -42,7 +42,7 @@ const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const centerOf = (r) => ({ x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 });
 const contains = (r, p) => p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
 const overlaps = (a, b) => a.right > b.left && b.right > a.left && a.bottom > b.top && b.bottom > a.top;
-const isOnPage = (p) => p.x >= 0 && p.x <= PAGE_WIDTH && p.y >= 0 && p.y <= PAGE_HEIGHT;
+const isOnPage = (p, paper) => p.x >= 0 && p.x <= paper.width && p.y >= 0 && p.y <= paper.height;
 const cornersOf = ({ left, top, right, bottom }) => [
   { x: left, y: top }, { x: right, y: top }, { x: right, y: bottom }, { x: left, y: bottom },
 ];
@@ -306,11 +306,13 @@ const BANDS = 64;
 /** 手畫的圈，頭尾自動相連。用繞行圈數判斷，頭尾重疊的地方才不會被當成圈外。 */
 export class LassoArea {
   #points;
+  #paper;
   /** 每個橫帶經過哪些邊，以邊的終點編號表示。圈住整頁時不必每次檢查上千個邊。 */
   #edges = Array.from({ length: BANDS }, () => []);
 
-  constructor(points) {
+  constructor(points, paper = A4) {
     this.#points = points;
+    this.#paper = paper;
     this.bounds = boundsOf(points);
     points.forEach((to, i) => {
       const from = points.at(i - 1);
@@ -340,7 +342,7 @@ export class LassoArea {
 
   /** 看得見的部分有一半以上在圈內。超出頁面的不算；全部都超出時仍要選得到，才能移回來。 */
   mostlyContains(ink) {
-    const onPage = ink.samples.filter(isOnPage);
+    const onPage = ink.samples.filter((p) => isOnPage(p, this.#paper));
     const samples = onPage.length > 0 ? onPage : ink.samples;
     return samples.filter((p) => this.contains(p)).length * 2 > samples.length;
   }
@@ -375,7 +377,7 @@ export class LassoArea {
         if (Math.max(from.x, to.x) < left || Math.min(from.x, to.x) > right) continue;
         if (Math.max(from.y, to.y) < top || Math.min(from.y, to.y) > bottom) continue;
         const point = contact(a, b, from, to, reach);
-        if (point && isOnPage(point) && ink.isKept(point)) return true;
+        if (point && isOnPage(point, this.#paper) && ink.isKept(point)) return true;
       }
     }
     return false;
@@ -386,9 +388,9 @@ export class LassoArea {
  * 選取的筆跡編號，順序與 strokes 相同。不認得筆刷的筆跡沒有顯示，所以不選。
  * zoom 用來判斷圈是否小到像誤觸（螢幕上 1.5 毫米），1 是實際尺寸。
  */
-export function lassoSelect(strokes, path, zoom = 1) {
+export function lassoSelect(strokes, path, zoom = 1, paper = A4) {
   if (path.length < 2) return [];
-  const area = new LassoArea(path);
+  const area = new LassoArea(path, paper);
   const { left, top, right, bottom } = area.bounds;
   if (Math.max(right - left, bottom - top) < mm(MIN_LASSO_MM) / zoom) return [];
   return strokes
@@ -478,11 +480,11 @@ export function restyleStroke(stroke, style) {
  * 可以縮放的倍率 { min, max }，一定包含 1。粗細會一起縮放，所以要留在允許的範圍；放大後也不可超過一頁。
  * size 是選取範圍 { width, height }，頁面單位。
  */
-export function scaleLimits(widthsMicrometers, { width, height }) {
+export function scaleLimits(widthsMicrometers, { width, height }, paper = A4) {
   const smallest = Math.max(
     MIN_WIDTH_MICROMETERS / Math.min(...widthsMicrometers), MIN_SCALED_SIZE / Math.max(width, height));
   const largest = Math.min(
-    MAX_WIDTH_MICROMETERS / Math.max(...widthsMicrometers), PAGE_WIDTH / width, PAGE_HEIGHT / height);
+    MAX_WIDTH_MICROMETERS / Math.max(...widthsMicrometers), paper.width / width, paper.height / height);
   return { min: Math.min(smallest, 1), max: Math.max(largest, 1) };
 }
 
@@ -509,9 +511,10 @@ export function shiftInto(paper, content) {
 }
 
 /** 第 index 頁的紙張，以第 origin 頁的頁面座標表示。 */
-const paperAt = (index, origin) => {
-  const top = (index - origin) * PAGE_PITCH;
-  return { left: 0, top, right: PAGE_WIDTH, bottom: top + PAGE_HEIGHT };
+const paperAt = (layout, index, origin) => {
+  const from = layout.originOf(origin), to = layout.originOf(index), { width, height } = layout.sizeOf(index);
+  const left = to.x - from.x, top = to.y - from.y;
+  return { left, top, right: left + width, bottom: top + height };
 };
 
 /** 拖到紙張外面的筆跡會看不見，所以必要時整組往回移，相對位置不變。strokeBounds 是每一筆變換前的外框。 */
@@ -519,7 +522,7 @@ function settle(bounds, by, papers, strokeBounds) {
   const dropped = mapBounds(by, bounds);
   const paper = papers[nearestPaper(centerOf(dropped), papers)];
   if (!contains(paper, centerOf(dropped))) return movedBy(by, shiftInto(paper, dropped));
-  const stack = { ...papers[0], bottom: papers.at(-1).bottom };
+  const stack = union(papers);
   const isVisible = strokeBounds.every((r) => overlaps(mapBounds(by, r), stack));
   return isVisible ? by : movedBy(by, shiftInto(stack, dropped));
 }
@@ -529,19 +532,21 @@ function settle(bounds, by, papers, strokeBounds) {
  * 中心留在紙上而且每一筆都看得見時不變，否則整組移回紙內。
  * 沒有給 strokes 時無法確認每一筆都看得見，所以超出紙張就移回。
  */
-export function limitToPage(bounds, similarity, strokes = null) {
-  if (strokes) return settle(bounds, similarity, [PAPER], strokes.map((s) => visibleInk(s).bounds));
-  return movedBy(similarity, shiftInto(PAPER, mapBounds(similarity, bounds)));
+export function limitToPage(bounds, similarity, strokes = null, paper = A4) {
+  if (strokes) return settle(bounds, similarity, [paperRect(paper)], strokes.map((s) => visibleInk(s).bounds));
+  return movedBy(similarity, shiftInto(paperRect(paper), mapBounds(similarity, bounds)));
 }
 
 /**
  * 可以拖到其他頁時，每一筆放下後的位置。strokes 都在第 pageIndex 頁，similarity 也用這一頁的座標。
  * 回傳 { similarity, placements: { stroke, pageIndex, similarity }[] }：外層的是整組移回紙內之後的，
  * placements 的已換算成新頁面的座標，可直接交給 transformStroke。筆跡歸到中心所在的頁面，順序不變。
+ * sizes 是每一頁的紙張，只給數字時都是 A4。
  */
-export function placeOnPages(strokes, similarity, pageIndex, pageCount) {
+export function placeOnPages(strokes, similarity, pageIndex, sizes) {
   if (strokes.length === 0) return { similarity, placements: [] };
-  const papers = Array.from({ length: pageCount }, (_, index) => paperAt(index, pageIndex));
+  const layout = new PaperLayout(Array.isArray(sizes) ? sizes : Array(sizes).fill(A4));
+  const papers = layout.papers.map((_, index) => paperAt(layout, index, pageIndex));
   const settled = settle(strokesBounds(strokes), similarity, papers, strokes.map((s) => visibleInk(s).bounds));
   const placements = strokes.map((stroke) => {
     const bounds = mapBounds(settled, visibleInk(stroke).bounds);
@@ -551,7 +556,7 @@ export function placeOnPages(strokes, similarity, pageIndex, pageCount) {
     return {
       stroke,
       pageIndex: index,
-      similarity: movedBy(settled, { x: nudge.x, y: nudge.y - papers[index].top }),
+      similarity: movedBy(settled, { x: nudge.x - papers[index].left, y: nudge.y - papers[index].top }),
     };
   });
   return { similarity: settled, placements };
@@ -565,15 +570,15 @@ export function placeOnPages(strokes, similarity, pageIndex, pageCount) {
  * last：上一次回傳的 paste，複製或剪下之後要改回 null。zoom：1 是實際尺寸，錯開的距離以螢幕為準。
  * 回傳 { similarity, paste }。
  */
-export function pastePlacement({ bounds, pageId, center = null, last = null, zoom = 1 }) {
-  const at = center ?? centerOf(PAPER);
+export function pastePlacement({ bounds, pageId, center = null, last = null, zoom = 1, paper = A4 }) {
+  const at = center ?? centerOf(paperRect(paper));
   const isSamePlace = last !== null && last.pageId === pageId && last.center.x === at.x && last.center.y === at.y;
   const step = ((isSamePlace ? last.step : 0) % MAX_PASTE_STEPS) + 1;
   const apart = (mm(PASTE_STEP_MM) * step) / zoom;
   const from = centerOf(bounds);
   const moved = translation(at.x + apart - from.x, at.y + apart - from.y);
   return {
-    similarity: movedBy(moved, shiftInto(PAPER, mapBounds(moved, bounds))),
+    similarity: movedBy(moved, shiftInto(paperRect(paper), mapBounds(moved, bounds))),
     paste: { pageId, center: { x: at.x, y: at.y }, step },
   };
 }

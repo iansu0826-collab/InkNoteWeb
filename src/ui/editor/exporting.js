@@ -66,18 +66,32 @@ async function hand(title, message, blob, name) {
 export async function exportPdf(controller, pageIds = null) {
   const { notebook, readOnly } = controller.state
   let omitted = 0
+  let omittedImages = 0
   let pageCount = 0
   const blob = await make('匯出 PDF', true, (show, signal) =>
     controller.exportPdf((progress) => {
       omitted = progress.omittedStrokes
+      omittedImages = progress.omittedImages
       pageCount = progress.pageCount
       show(progress.finishedPages < pageCount ? `正在處理第 ${progress.finishedPages + 1}／${pageCount} 頁…` : '正在產生檔案…')
     }, signal, pageIds))
   if (!blob) return
   const messages = [`PDF 已準備好，共 ${pageCount} 頁。`]
   if (omitted > 0) messages.push(`注意：有 ${omitted} 筆筆跡無法處理，沒有放進這份 PDF。筆記裡的筆跡仍然保留。`)
+  if (omittedImages > 0) messages.push(`注意：有 ${omittedImages} 張圖片讀不出來，沒有放進這份 PDF。`)
   if (readOnly && notebook.readOnly) messages.push('這本筆記裡無法顯示的內容不會出現在 PDF。')
   await hand('匯出 PDF', messages.join(''), blob, fileName(notebook.name, 'pdf'))
+}
+
+/** 目前這一頁的圖片。type 是 'image/png' 或 'image/jpeg'。 */
+export async function exportImage(controller, type) {
+  const { notebook, pages, currentPageId } = controller.state
+  const extension = type === 'image/png' ? 'png' : 'jpg', title = `匯出 ${extension.toUpperCase()}`
+  const result = await make(title, false, () => controller.exportImage(currentPageId, type))
+  if (!result) return
+  const number = pages.findIndex((page) => page.id === currentPageId) + 1
+  const warning = result.omitted > 0 ? `注意：有 ${result.omitted} 筆筆跡無法處理，沒有放進圖片。` : ''
+  await hand(title, `第 ${number} 頁的圖片已準備好。${warning}`, result.blob, fileName(`${notebook.name} 第 ${number} 頁`, extension))
 }
 
 /** produce 產生 Blob。使用者真的存了檔案，才呼叫 markExported。 */

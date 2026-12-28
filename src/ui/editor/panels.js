@@ -1,11 +1,12 @@
 /** 工具列與操作列打開的面板：快捷筆、橡皮擦、選取筆跡的樣式。 */
-import { brushSettings, CURRENT_PEN, cssColor } from '../../core/pens.js'
+import { brushSettings, CURRENT_PEN, cssColor, LINES, penFor, settingsFor } from '../../core/pens.js'
 import { h } from '../library/dom.js'
 import { argbOf, discPosition, hexOf, MAX_LIGHTNESS, pickAt, pickedOf } from './color.js'
 import { svg } from './icons.js'
 import {
-  COMMON_COLORS, COMMON_WIDTHS_MM, ERASER_RANGE_MM, formatMm, formatPressure, micrometers, PRESSURE_RANGE,
-  previewScale, snapEraser, snapPressure, snapWidth, WIDTH_RANGE_MM,
+  COMMON_COLORS, COMMON_WIDTHS_MM, ERASER_RANGE_MM, formatMm, formatPressure, HIGHLIGHTER_COLORS, HIGHLIGHTER_WIDTH_RANGE_MM,
+  HIGHLIGHTER_WIDTHS_MM, micrometers, opacityOf, OPACITY_RANGE, PRESSURE_RANGE, previewScale, snapEraser, snapHighlighterWidth,
+  snapOpacity, snapPressure, snapWidth, WIDTH_RANGE_MM, withOpacity,
 } from './prefs.js'
 
 /** 瀏覽器不提供實際尺寸，以 iPad 的 132 ppi 估計。iPad mini 上會小約兩成。 */
@@ -69,8 +70,8 @@ function slider(label, [min, max], step, onInput) {
 }
 
 /** 一排常用粗細。onPick 收到毫米。回傳 { node, update(widthMicrometers|null) }。 */
-function widthChips(onPick) {
-  const chips = COMMON_WIDTHS_MM.map((mm) =>
+function widthChips(onPick, widths = COMMON_WIDTHS_MM) {
+  const chips = widths.map((mm) =>
     h('button', {
       type: 'button', class: 'chip', text: formatMm(mm), 'aria-label': `粗細 ${formatMm(mm)} 毫米`,
       on: { click: () => onPick(mm) },
@@ -78,7 +79,7 @@ function widthChips(onPick) {
   return {
     node: h('div', { class: 'chips' }, ...chips),
     update: (width) => chips.forEach((chip, i) =>
-      chip.setAttribute('aria-pressed', String(micrometers(COMMON_WIDTHS_MM[i]) === width))),
+      chip.setAttribute('aria-pressed', String(micrometers(widths[i]) === width))),
   }
 }
 
@@ -153,11 +154,22 @@ function colorPicker(onColor) {
   }
 }
 
+const LINE_LABELS = { solid: '實線', dashed: '虛線', dotted: '點線' }
+
+function lineChips(onPick) {
+  const chips = LINES.map((line) =>
+    h('button', { type: 'button', class: 'chip', text: LINE_LABELS[line], on: { click: () => onPick(line) } }))
+  return {
+    node: h('div', { class: 'chips', role: 'group', 'aria-label': '線型' }, ...chips),
+    update: (line) => chips.forEach((chip, i) => chip.setAttribute('aria-pressed', String(LINES[i] === line))),
+  }
+}
+
 /** 畫在白紙上的線，兩端是最輕、中間是最重時的粗細。 */
-function linePreview() {
+function linePreview(height = 36) {
   const path = svg('path', {})
   const node = h('div', { class: 'paper-preview', role: 'img', 'aria-label': '粗細、顏色與壓感的預覽' },
-    svg('svg', { width: PREVIEW_WIDTH, height: 36, viewBox: `0 0 ${PREVIEW_WIDTH} 36` }, path))
+    svg('svg', { width: PREVIEW_WIDTH, height, viewBox: `0 0 ${PREVIEW_WIDTH} ${height}` }, path))
   return {
     node,
     update(pen, pressure) {
@@ -165,15 +177,24 @@ function linePreview() {
         const fraction = i / PREVIEW_STEPS
         return [16 + (PREVIEW_WIDTH - 32) * fraction, (pen.widthMicrometers / 2000) * PIXELS_PER_MM * previewScale(fraction, pressure)]
       })
-      const side = (points, sign) => points.map(([x, half]) => `${x.toFixed(1)},${(18 + sign * half).toFixed(2)}`)
+      const side = (points, sign) => points.map(([x, half]) => `${x.toFixed(1)},${(height / 2 + sign * half).toFixed(2)}`)
       path.setAttribute('d', `M${[...side(edge, -1), ...side(edge.toReversed(), 1)].join('L')}Z`)
       path.setAttribute('fill', cssColor(pen.color))
+      const { penName, penVersion } = penFor(pen.line), { pattern } = settingsFor(penName, penVersion)
+      path.setAttribute('stroke', pattern ? cssColor(pen.color) : 'none')
+      if (!pattern) return
+      // 虛線不顯示壓感。圓頭會讓短線兩端各多出半個筆寬。
+      const wide = (pen.widthMicrometers / 1000) * PIXELS_PER_MM, [dash, gap] = pattern
+      path.setAttribute('d', `M16,${height / 2}H${PREVIEW_WIDTH - 16}`)
+      path.setAttribute('stroke-width', wide)
+      path.setAttribute('stroke-linecap', 'round')
+      path.setAttribute('stroke-dasharray', `${(dash - 1) * wide} ${(gap + 1) * wide}`)
     },
   }
 }
 
 /** 調整一支快捷筆，改了立刻生效。onChange 收到要改的項目。 */
-export function penPanel(pen, onChange) {
+export function penPanel(pen, onChange, onDropper) {
   let current = pen
   const change = (part) => {
     current = { ...current, ...part }
@@ -186,6 +207,7 @@ export function penPanel(pen, onChange) {
   const widths = widthChips((mm) => change({ widthMicrometers: micrometers(mm) }))
   const pressureLabel = heading('')
   const pressure = slider('壓感', PRESSURE_RANGE, 5, (percent) => change({ pressurePercent: snapPressure(percent) }))
+  const lines = lineChips((line) => change({ line }))
   const colors = swatches(COMMON_COLORS, (color) => change({ color }))
   const picker = colorPicker((color) => change({ color }))
 
@@ -199,12 +221,49 @@ export function penPanel(pen, onChange) {
     widths.update(current.widthMicrometers)
     pressureLabel.textContent = `壓感 ${formatPressure(percent)}`
     pressure.value = percent
+    lines.update(current.line ?? 'solid')
     colors.update(current.color)
     picker.update(current.color)
   }
   update()
   return h('div', { class: 'panel-content' },
-    preview.node, widthLabel, width, widths.node, pressureLabel, pressure, heading('顏色'), colors.node, ...picker.nodes)
+    preview.node, widthLabel, width, widths.node, pressureLabel, pressure, heading('線型'), lines.node, heading('顏色'), colors.node, ...picker.nodes,
+    h('button', { type: 'button', class: 'button', text: '從筆記取色', on: { click: onDropper } }))
+}
+
+/** 調整螢光筆。顏色包含不透明度，換顏色時不透明度不變。 */
+export function highlighterPanel(style, onChange, onDropper) {
+  let current = style
+  const change = (part) => {
+    current = { ...current, ...part }
+    update()
+    onChange(part)
+  }
+  const keepOpacity = (color) => change({ color: withOpacity(color, opacityOf(current.color)) })
+  const preview = linePreview(60)
+  const widthLabel = heading('')
+  const width = slider('粗細', HIGHLIGHTER_WIDTH_RANGE_MM, 0.5, (mm) => change({ widthMicrometers: micrometers(snapHighlighterWidth(mm)) }))
+  const widths = widthChips((mm) => change({ widthMicrometers: micrometers(mm) }), HIGHLIGHTER_WIDTHS_MM)
+  const opacityLabel = heading('')
+  const opacity = slider('不透明度', OPACITY_RANGE, 5, (percent) => change({ color: withOpacity(current.color, snapOpacity(percent)) }))
+  const opaque = (color) => color | (0xff << 24)
+  const colors = swatches(HIGHLIGHTER_COLORS.map(opaque), keepOpacity)
+  const picker = colorPicker(keepOpacity)
+  function update() {
+    preview.update(current, 0)
+    const mm = current.widthMicrometers / 1000
+    widthLabel.textContent = `粗細 ${formatMm(mm)} 毫米`
+    width.value = mm
+    widths.update(current.widthMicrometers)
+    opacityLabel.textContent = `不透明度 ${opacityOf(current.color)}%`
+    opacity.value = opacityOf(current.color)
+    colors.update(opaque(current.color))
+    picker.update(opaque(current.color))
+  }
+  update()
+  return h('div', { class: 'panel-content' },
+    preview.node, widthLabel, width, widths.node, opacityLabel, opacity, heading('顏色'), colors.node, ...picker.nodes,
+    h('button', { type: 'button', class: 'button', text: '從筆記取色', on: { click: onDropper } }))
 }
 
 /** 橡皮擦的模式。只擦除碰到的部分時，還可以調整大小。 */
@@ -238,8 +297,8 @@ export function eraserPanel({ eraserMode, eraserMm }, onChange) {
     size)
 }
 
-/** 選取的筆跡的顏色與粗細。不一致時 style 的項目是 null。penColors 是快捷筆的顏色。 */
-export function stylePanel(style, penColors, onChange) {
+/** 選取的筆跡的顏色與粗細。不一致時 style 的項目是 null。penColors 是快捷筆的顏色。選取的全部是螢光筆時，只換成螢光筆的顏色與粗細。 */
+export function stylePanel(style, penColors, onChange, isHighlighter = false) {
   let current = style
   const change = (part) => {
     current = { ...current, ...part }
@@ -247,9 +306,10 @@ export function stylePanel(style, penColors, onChange) {
     onChange(part)
   }
   const colorLabel = heading('')
-  const colors = swatches([...new Set([...COMMON_COLORS, ...penColors])], (color) => change({ color }))
+  const colors = swatches([...new Set([...(isHighlighter ? HIGHLIGHTER_COLORS : COMMON_COLORS), ...penColors])], (color) => change({ color }))
   const widthLabel = heading('')
-  const widths = widthChips((mm) => change({ widthMicrometers: micrometers(mm) }))
+  const widths = widthChips((mm) => change({ widthMicrometers: micrometers(mm) }), isHighlighter ? HIGHLIGHTER_WIDTHS_MM : undefined)
+  const lines = lineChips((line) => change({ line }))
   function update() {
     colorLabel.textContent = current.color === null ? '顏色（目前不一致）' : '顏色'
     colors.update(current.color)
@@ -258,7 +318,8 @@ export function stylePanel(style, penColors, onChange) {
       ? '粗細（目前不一致）'
       : `粗細 ${formatMm(current.widthMicrometers / 1000)} 毫米`
     widths.update(current.widthMicrometers)
+    lines.update(current.line)
   }
   update()
-  return h('div', { class: 'panel-content' }, colorLabel, colors.node, widthLabel, widths.node)
+  return h('div', { class: 'panel-content' }, colorLabel, colors.node, widthLabel, widths.node, ...(isHighlighter ? [] : [heading('線型'), lines.node]))
 }

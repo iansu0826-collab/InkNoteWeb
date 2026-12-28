@@ -1,16 +1,22 @@
-// 把筆記寫成向量 PDF，一頁一張 A4。一次只處理一頁，做完就壓縮成 Blob。
+// 把筆記寫成向量 PDF，每頁用自己的紙張大小。一次只處理一頁，做完就壓縮成 Blob。
 //
 // onProgress 收到 { finishedPages, pageCount, omittedStrokes }：每頁開始前一次，全部完成後再一次。
 // omittedStrokes 是到目前為止沒有放進 PDF 的筆數（不認得筆刷或資料損毀）。
-// 最後一次不是 0 時，呼叫端必須告訴使用者。
+// omittedImages 是讀不出來而沒有放進去的圖片與匯入的 PDF。最後一次任何一個不是 0 時，呼叫端必須告訴使用者。
 //
 // 取消時丟出 signal.reason（預設是 AbortError）。
-import { PAGE_WIDTH, PAGE_HEIGHT, UNITS_PER_MM } from '../core/units.js';
+import { A4, paperOf, paperRect, pdfAreaOf, samePaper } from '../core/paper.js';
+import { UNITS_PER_MM } from '../core/units.js';
+import { shownColor, splitLayers } from '../core/pens.js';
+import { FULL_CROP } from '../edit/objects.js';
 import { decodeErasures } from '../format/erasures.js';
+import { imageContent, writeImage, writePdfPart, writeText } from './images.js';
 import { DOT_COLOR, DOT_DIAMETER, LINE_COLOR, LINE_WIDTH, pagePattern, visibleMarks } from '../engine/pattern.js';
 
 /** 一個頁面單位等於幾 pt（1/72 吋）。 */
 const SCALE = 72 / 25.4 / UNITS_PER_MM;
+/** 匯入的 PDF 是 300 dpi，一個頁面單位等於幾個像素。 */
+const PIXELS_PER_UNIT = 300 / 254;
 const CHUNK_LENGTH = 1 << 16;
 /** 連續計算這麼久就讓出一次，畫面才不會卡住，也才收得到取消。 */
 const SLICE_MILLIS = 12;
@@ -27,35 +33,87 @@ function num(value) {
   return value < 0 && scaled > 0 ? `-${text}` : text;
 }
 
-export async function exportPdf({ name, pages, strokesOf, engine, onProgress, signal }) {
+/** objectsOf(pageId) 與 fileOf(fileId) 省略時沒有圖片。匯入的 PDF 是 300 dpi 的圖片，與三星版相同。renderPart 只在測試時換掉。 */
+export async function exportPdf({ name, pages, strokesOf, objectsOf = async () => [], fileOf, engine, onProgress, signal, renderPart = writePdfPart }) {
   if (pages.length === 0) throw new Error('沒有可以匯出的頁面');
   const file = new PdfFile();
   const [catalog, tree, info] = [file.reserve(), file.reserve(), file.reserve()];
   const pageIds = [];
-  let omittedStrokes = 0;
-  const report = (finishedPages) => onProgress?.({ finishedPages, pageCount: pages.length, omittedStrokes });
+  let omittedStrokes = 0, omittedImages = 0;
+  const imageIds = new Map(); // 檔案的編號 → 物件的編號，好幾頁共用
+  const imageOf = async (fileId) => {
+    if (!imageIds.has(fileId)) {
+      imageIds.set(fileId, await writeImage(await fileOf(fileId), file).catch((error) => {
+        console.error('圖片無法放進 PDF', error);
+        return null;
+      }));
+    }
+    return imageIds.get(fileId);
+  };
+  /** 匯入的 PDF 只放看得到的部分，檔案才不會太大，也不會藏著看不到的內容。shown 見 writePdfPart。 */
+  const partOf = (source, shown) => {
+    signal?.throwIfAborted();
+    return renderPart(source, fileOf, file, shown).catch((error) => {
+      console.error('匯入的 PDF 無法放進去', error);
+      omittedImages++;
+      return null;
+    });
+  };
+  const report = (finishedPages) => onProgress?.({ finishedPages, pageCount: pages.length, omittedStrokes, omittedImages });
 
   for (const page of pages) {
     signal?.throwIfAborted();
     report(pageIds.length);
     const strokes = await strokesOf(page.id);
     const states = new Map(); // ExtGState 的名稱與內容
+    const pictures = [], used = new Set();
+    let background = '';
+    if (page.pdf) {
+      const part = await partOf(page.pdf, (points) => {
+        const whole = pdfAreaOf(page, points), shown = shownPart(whole, paperOf(page));
+        return shown && { area: shown, scale: ((whole.right - whole.left) / points.width) * PIXELS_PER_UNIT };
+      });
+      if (part?.id) {
+        const whole = pdfAreaOf(page, part.points), [width, height] = [whole.right - whole.left, whole.bottom - whole.top], { area } = part;
+        const [left, top, right, bottom] = [whole.left + area.left * width, whole.top + area.top * height, whole.left + area.right * width, whole.top + area.bottom * height];
+        background = imageContent({ x: (left + right) / 2, y: (top + bottom) / 2, width: right - left, height: bottom - top, radians: 0, crop: FULL_CROP }, `I${part.id}`);
+        used.add(part.id);
+      }
+    }
+    for (const object of await objectsOf(page.id)) {
+      signal?.throwIfAborted();
+      if (object.kind === 'pdf') {
+        const { crop } = object;
+        const part = await partOf(object, (points) => ({ area: crop, scale: (object.width / (crop.right - crop.left) / points.width) * PIXELS_PER_UNIT }));
+        if (!part?.id) continue;
+        pictures.push(imageContent({ ...object, crop: FULL_CROP }, `I${part.id}`));
+        used.add(part.id);
+        continue;
+      }
+      const imageId = object.text === undefined ? await imageOf(object.fileId) : await writeText(object, file);
+      if (imageId === null) { omittedImages++; continue; }
+      pictures.push(imageContent(object, `I${imageId}`));
+      used.add(imageId);
+    }
+    const { highlights, pens } = splitLayers(strokes);
+    const layerId = highlights.length ? await writeHighlights({ strokes: highlights, paper: paperOf(page), engine, signal, file, omit: (count) => { omittedStrokes += count; } }) : null;
+    if (layerId) states.set('HM', '<< /BM /Multiply >>');
     const content = await deflate(async (write) => {
-      omittedStrokes += await writePage({ page, strokes, engine, signal, write, states, file });
+      omittedStrokes += await writePage({ page, strokes: pens, pictures: pictures.join(''), background, layerId, engine, signal, write, states, file });
     });
     const contentId = file.reserve();
     file.stream(contentId, '/Filter /FlateDecode', content);
-    const resources = [...states].map(([key, value]) => `/${key} ${value}`).join(' ');
+    const resources = resourceList(states);
     const id = file.reserve();
-    file.object(id, `<< /Type /Page /Parent ${tree} 0 R /Contents ${contentId} 0 R`
+    const paper = paperOf(page), xObjects = [...(layerId ? [`/HL ${layerId} 0 R`] : []), ...[...used].map((it) => `/I${it} ${it} 0 R`)];
+    file.object(id, `<< /Type /Page /Parent ${tree} 0 R${samePaper(paper, A4) ? '' : ` /MediaBox [0 0 ${sizeText(paper)}]`} /Contents ${contentId} 0 R`
       + ' /Group << /S /Transparency /CS /DeviceRGB >>'
-      + ` /Resources << /ExtGState << ${resources} >> >> >>`);
+      + ` /Resources << /ExtGState << ${resources} >>${xObjects.length ? ` /XObject << ${xObjects.join(' ')} >>` : ''} >> >>`);
     pageIds.push(id);
   }
   signal?.throwIfAborted();
 
-  const size = [PAGE_WIDTH, PAGE_HEIGHT].map((length) => (length * SCALE).toFixed(4)).join(' ');
-  file.object(tree, `<< /Type /Pages /Count ${pageIds.length} /MediaBox [0 0 ${size}]`
+  file.object(tree, `<< /Type /Pages /Count ${pageIds.length} /MediaBox [0 0 ${sizeText(A4)}]`
     + ` /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] >>`);
   file.object(info, `<< /Title ${textString(name)} /Producer (InkNote) >>`);
   file.object(catalog, `<< /Type /Catalog /Pages ${tree} 0 R /ViewerPreferences << /DisplayDocTitle true >> >>`);
@@ -64,24 +122,56 @@ export async function exportPdf({ name, pages, strokesOf, engine, onProgress, si
   return blob;
 }
 
+/** whole 在紙張內的部分，佔 whole 的比例。完全在外面時為 null。 */
+function shownPart(whole, paper) {
+  const { right, bottom } = paperRect(paper), [width, height] = [whole.right - whole.left, whole.bottom - whole.top];
+  const area = {
+    left: Math.max(0, -whole.left / width), top: Math.max(0, -whole.top / height),
+    right: Math.min(1, (right - whole.left) / width), bottom: Math.min(1, (bottom - whole.top) / height),
+  };
+  return area.right > area.left && area.bottom > area.top ? area : null;
+}
+
+const sizeText = ({ width, height }) => [width, height].map((length) => (length * SCALE).toFixed(4)).join(' ');
+
 /** 回傳沒有畫出來的筆數。 */
-async function writePage({ page, strokes, engine, signal, write, states, file }) {
-  let text = `${SCALE.toFixed(8)} 0 0 ${(-SCALE).toFixed(8)} 0 ${(PAGE_HEIGHT * SCALE).toFixed(4)} cm\n`;
-  text += patternContent(page.style);
+async function writePage({ page, strokes, pictures, background, layerId, ...tools }) {
+  const paper = paperOf(page);
+  let text = `${SCALE.toFixed(8)} 0 0 ${(-SCALE).toFixed(8)} 0 ${(paper.height * SCALE).toFixed(4)} cm\n`;
+  text += background + patternContent(page.style, paper) + pictures;
+  if (layerId) text += 'q\n/HM gs\n/HL Do\nQ\n';
+  return writeStrokes(strokes, text, { ...tools, paper });
+}
+
+/** 所有螢光筆合成一層，先彼此混色，再整層以相乘貼上，與畫面相同。回傳物件編號。 */
+async function writeHighlights({ strokes, paper, engine, signal, file, omit }) {
+  const states = new Map();
+  const content = await deflate(async (write) => omit(await writeStrokes(strokes, '', { paper, engine, signal, write, states, file })));
+  const id = file.reserve();
+  file.stream(id, `/Type /XObject /Subtype /Form /BBox [0 0 ${paper.width} ${paper.height}]`
+    + ` /Group << /S /Transparency /CS /DeviceRGB /I true >> /Resources << /ExtGState << ${resourceList(states)} >> >> /Filter /FlateDecode`, content);
+  return id;
+}
+
+const resourceList = (states) => [...states].map(([key, value]) => `/${key} ${value}`).join(' ');
+
+/** 座標已經是頁面單位。回傳沒有畫出來的筆數。 */
+async function writeStrokes(strokes, start, { paper, engine, signal, write, states, file }) {
+  let text = start;
   let omitted = 0;
   let resumedAt = performance.now();
   for (const stroke of strokes) {
     const shape = shapeOf(stroke, engine);
     if (!shape) omitted++;
     else if (shape.outlines.length > 0) {
-      const color = stroke.color >>> 0;
+      const color = shownColor(stroke) >>> 0;
       const alpha = color >>> 24;
       states.set(`A${alpha}`, `<< /ca ${(alpha / 255).toFixed(4)} >>`);
       text += 'q\n';
       if (shape.paths.length > 0) {
         const mask = file.reserve();
-        file.stream(mask, `/Type /XObject /Subtype /Form /BBox [0 0 ${PAGE_WIDTH} ${PAGE_HEIGHT}]`
-          + ' /Group << /S /Transparency /CS /DeviceGray /I true >>', maskContent(shape.paths));
+        file.stream(mask, `/Type /XObject /Subtype /Form /BBox [0 0 ${paper.width} ${paper.height}]`
+          + ' /Group << /S /Transparency /CS /DeviceGray /I true >>', maskContent(shape.paths, paper));
         states.set(`M${mask}`, `<< /SMask << /S /Luminosity /BC [1] /G ${mask} 0 R >> >>`);
         text += `/M${mask} gs\n`;
       }
@@ -121,8 +211,8 @@ function shapeOf(stroke, engine) {
 }
 
 /** 畫在所有筆跡下面。點是長度為 0 的圓頭線。 */
-function patternContent(style) {
-  const marks = visibleMarks(pagePattern(style, PAGE_WIDTH, PAGE_HEIGHT), PAGE_WIDTH, PAGE_HEIGHT);
+function patternContent(style, { width, height }) {
+  const marks = visibleMarks(pagePattern(style, width, height), width, height);
   if (marks.length === 0) return '';
   const isDots = style === 'dots';
   const color = parseInt((isDots ? DOT_COLOR : LINE_COLOR).slice(1), 16);
@@ -144,8 +234,8 @@ function outlineContent(values) {
  * 舊格式的擦除：圓頭粗線。白色保留、黑色擦掉，當成這一筆自己的遮罩，不會影響其他筆跡。
  * 只有一個點時畫長度為 0 的線，圓頭會變成一個圓點。
  */
-function maskContent(paths) {
-  let text = `1 g 0 0 ${PAGE_WIDTH} ${PAGE_HEIGHT} re f\n0 G 1 J 1 j\n`;
+function maskContent(paths, { width, height }) {
+  let text = `1 g 0 0 ${width} ${height} re f\n0 G 1 J 1 j\n`;
   for (const { diameter, points } of paths) {
     text += `${num(diameter)} w\n${num(points[0].x)} ${num(points[0].y)} m\n`;
     for (const p of points.length > 1 ? points.slice(1) : points) text += `${num(p.x)} ${num(p.y)} l\n`;

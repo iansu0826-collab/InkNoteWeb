@@ -1,15 +1,18 @@
 // 上下排列的頁面：顯示、捲動縮放，以及書寫、擦除與圈選的輸入（InkCanvas.kt、InkNotebook.kt、PenInput.kt）。
 // 不存檔也不管復原。內部一律使用實體像素，只有對外的 selectionRect 是相對於 host 的 CSS 像素。
-import { CURRENT_PEN, DEFAULT_STYLE } from '../core/pens.js';
+import { paperOf, paperRect, pdfAreaOf, samePaper } from '../core/paper.js';
+import { DEFAULT_STYLE, HIGHLIGHTER_PEN, isHighlighter, penFor } from '../core/pens.js';
 import { PageEraser, prepareErasing } from '../edit/eraser.js';
+import { inDrawingOrder, objectAt, objectBounds, objectScaleLimits } from '../edit/objects.js';
 import {
-  DRAG_SLOP_MM, LASSO_SPACING_MM, compose, degreesOf, dragSelection, handleAt, lassoSelect, scaleLimits, selectionAngle,
+  DRAG_SLOP_MM, MIN_LASSO_MM, LASSO_SPACING_MM, compose, degreesOf, dragSelection, handleAt, lassoSelect, scaleLimits, selectionAngle,
   selectionFrame, strokesBounds,
 } from '../edit/selection.js';
+import { ImageCache, decodeSource, paintObjects, releasePdfs } from '../engine/images.js';
 import { outlineBounds, paintStrokes } from '../engine/paint.js';
 import { HoldDetector } from '../recognize/hold.js';
 import { FingerGestures, PALM_CONTACT_MM, canErase, flingDistance, flingSpeed } from './gestures.js';
-import { NO_TILES, PAGE_RECT, ViewState, centerOf, intersect, reachesPage, union } from './geometry.js';
+import { NO_TILES, ViewState, centerOf, inflate, intersect, reachesPage, union } from './geometry.js';
 import { LiveCanvas } from './live.js';
 import { Overlay } from './overlay.js';
 import { PageLayers, newCanvas } from './pageLayers.js';
@@ -41,6 +44,11 @@ const MAX_PREVIEW_SIDE = 4096;
 const MAX_PREVIEW_PIXELS = 4_000_000;
 /** 沒有空間時，隔多久再試。 */
 const RETRY_MILLIS = 1000;
+/** 底圖 PDF 放大超過這麼多倍才另外畫清楚。 */
+const SHARP_ENOUGH = 1.1;
+/** 畫清楚的部分最多幾個像素，約 32 MB。 */
+const MAX_DETAIL_PIXELS = 8_000_000;
+const NOWHERE = { left: 0, top: 0, right: 0, bottom: 0 };
 /** 診斷保留最近幾筆。 */
 const MAX_STATS = 20;
 /** 重複的點只往回找這麼多點，至少要涵蓋一次重送的整批。 */
@@ -51,6 +59,11 @@ const defaultPixelsPerMm = () => (Math.min(screen.width, screen.height) === 744 
 
 class Entry {
   strokes = null;
+  /** 圖片，由下往上。 */
+  objects = [];
+  hiddenObject = null;
+  /** 底圖 PDF 看得到的部分另外畫清楚：{ image, area, scale }，area 是頁面單位，scale 是 1 個頁面單位等於幾個像素。 */
+  detail = null;
   /** 還沒載入時就寫下的筆跡，載入後併進去。 */
   waiting = [];
   /** 拖動圈選時暫時不畫的編號。 */
@@ -72,6 +85,7 @@ class Entry {
   setStrokes(strokes) { this.strokes = strokes; this.#shown = null; }
   setWaiting(strokes) { this.waiting = strokes; this.#shown = null; }
   setHidden(ids) { this.hidden = ids; this.#shown = null; }
+  get shownObjects() { return this.hiddenObject === null ? this.objects : this.objects.filter((it) => it.id !== this.hiddenObject); }
 }
 
 export class PageView {
@@ -113,7 +127,8 @@ export class PageView {
   #holdTravel;
   #stats = [];
 
-  #selection = null; // { pageId, ids:Set, bounds }
+  #selection = null; // { pageId, ids:Set, objectId, bounds }
+  #images;
   #preview = null; // { pageId, similarity, canvas, … }
   /** 拖動已經結束，但新的位置還沒畫好，暫時留著。 */
   #leaving = null;
@@ -128,6 +143,7 @@ export class PageView {
     this.#host = host;
     this.#engine = engine;
     this.#callbacks = callbacks;
+    this.#images = new ImageCache((fileId) => callbacks.readFile(fileId), (isSame) => this.#onImage(isSame), this.#isPaused);
 
     if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
     const root = this.#root = document.createElement('div');
@@ -160,12 +176,13 @@ export class PageView {
     const existing = new Map(this.#entries.map((e) => [e.id, e]));
     const current = this.#entries[this.#view.currentPage];
     const index = current ? pages.findIndex((p) => p.id === current.id) : -1;
-    this.#view.changePages(pages.length, index < 0 ? null : index);
+    this.#view.changePages(pages.map(paperOf), index < 0 ? null : index);
     this.#entries = pages.map((page) => {
       const entry = existing.get(page.id);
       if (!entry) return new Entry(page);
       existing.delete(page.id);
       const isRestyled = entry.page.style !== page.style;
+      if (!samePaper(paperOf(entry.page), paperOf(page))) this.#releaseLayers(entry);
       entry.page = page;
       if (isRestyled) entry.layers?.tiles.invalidate();
       return entry;
@@ -177,9 +194,10 @@ export class PageView {
     this.#schedule();
   }
 
-  setStrokes(pageId, strokes) {
+  setStrokes(pageId, strokes, objects = []) {
     const entry = this.#find(pageId);
     if (!entry) return;
+    entry.objects = objects;
     // 外部的內容通常已經包含等待期間寫下的，同編號的以外部為準。
     const known = new Set(strokes.map((s) => s.id));
     entry.setStrokes([...strokes, ...entry.waiting.filter((s) => !known.has(s.id))].sort((a, b) => a.id - b.id));
@@ -197,9 +215,10 @@ export class PageView {
 
   /** 同一個編號同時在 removed 與 added 代表換掉。畫面上已經是同樣的內容時沒有影響。 */
   applyEdits(edits) {
-    for (const { pageId, removed, added } of edits) {
+    for (const { pageId, removed, added, removedObjects = [], addedObjects = [] } of edits) {
       const entry = this.#find(pageId);
       if (!entry) continue;
+      if (entry.strokes && removedObjects.length + addedObjects.length) this.#changeObjects(entry, removedObjects, addedObjects);
       const ids = new Set(removed.map((s) => s.id));
       if (entry.strokes) this.#change(entry, withEdit(entry.strokes, ids, added));
       else if (entry.waiting.some((s) => ids.has(s.id))) {
@@ -230,10 +249,11 @@ export class PageView {
   }
 
   setSelection(selection) {
-    const isSame = selection && this.#selection?.pageId === selection.pageId && selection.ids.length === this.#selection.ids.size
+    const isSame = selection && this.#selection?.pageId === selection.pageId && (selection.objectId ?? null) === this.#selection.objectId && selection.ids.length === this.#selection.ids.size
       && selection.ids.every((id) => this.#selection.ids.has(id));
     if (!isSame) this.#abandonDrag();
-    this.#selection = selection && selection.ids.length ? { pageId: selection.pageId, ids: new Set(selection.ids), bounds: null } : null;
+    const objectId = selection?.objectId ?? null;
+    this.#selection = selection && (selection.ids.length || objectId !== null) ? { pageId: selection.pageId, ids: new Set(selection.ids), objectId, bounds: null } : null;
     if (this.#selection) this.#updateSelection(this.#selection.pageId);
     this.#schedule();
   }
@@ -269,8 +289,17 @@ export class PageView {
     const index = this.#entries.findIndex((e) => e.id === pageId);
     if (index < 0 || this.#view.isEmpty) return null;
     const transform = this.#view.transform.ofPage(index), { width, height } = this.#view.viewport;
-    const seen = intersect(transform.rectToScreen(PAGE_RECT), { left: 0, top: 0, right: width, bottom: height });
+    const seen = intersect(transform.rectToScreen(paperRect(paperOf(this.#entries[index].page))), { left: 0, top: 0, right: width, bottom: height });
     return seen && transform.toPage(centerOf(seen));
+  }
+
+  /** 視窗座標換成 { pageId, point, scale }，不在頁面上時為 null。scale 是一個頁面單位等於幾個實體像素。 */
+  pointAt(clientX, clientY) {
+    this.#locate();
+    const p = this.#at({ clientX, clientY }), index = this.#view.pageAt(p);
+    if (index === null) return null;
+    const transform = this.#view.transform.ofPage(index);
+    return { pageId: this.#entries[index].id, point: transform.toPage(p), scale: transform.scale };
   }
 
   /** value 是螢幕上 1 毫米等於幾個 CSS 像素。 */
@@ -308,6 +337,8 @@ export class PageView {
     this.#showPreview(null);
     this.#dropLeaving();
     this.#entries.forEach((e) => this.#releaseLayers(e));
+    this.#images.retain([]);
+    releasePdfs();
     this.#live.release();
     this.#root.remove();
   }
@@ -563,10 +594,11 @@ export class PageView {
   #startWriting(e, p) {
     const index = this.#view.pageAt(p), entry = index === null ? null : this.#entries[index];
     if (!entry) return;
-    const style = this.#style, live = this.#engine.startLive({ ...CURRENT_PEN, ...style });
+    const version = this.#tool === 'highlighter' ? HIGHLIGHTER_PEN : penFor(this.#style.line);
+    const style = this.#style, live = this.#engine.startLive({ ...version, ...style });
     const { widthMicrometers, color, pressurePercent } = style, perMm = this.#view.mmToScreen(1), now = performance.now();
     const transform = this.#view.transform.ofPage(index);
-    this.#pen = { kind: 'write', id: e.pointerId, entry, live, transform, hasFailed: false, style: { widthMicrometers, color, pressurePercent }, holdTimer: 0 };
+    this.#pen = { kind: 'write', id: e.pointerId, entry, live, version, transform, hasFailed: false, style: { widthMicrometers, color, pressurePercent }, holdTimer: 0 };
     const down = this.#sample(e), clock = new PenClock(down, now);
     Object.assign(this.#pen, {
       clock,
@@ -577,7 +609,7 @@ export class PageView {
     });
     this.#stats = [...this.#stats, this.#pen.stats].slice(-MAX_STATS);
     this.#view.isLocked = true;
-    this.#live.start(color, transform);
+    this.#live.start(color, transform, entry.page);
     this.#draw([down], []);
   }
 
@@ -649,7 +681,7 @@ export class PageView {
   }
 
   #commitStroke() {
-    const { entry, live, style, holdTimer } = this.#pen;
+    const { entry, live, version, style, holdTimer } = this.#pen;
     clearTimeout(holdTimer);
     this.#pen = null;
     this.#view.isLocked = false;
@@ -658,7 +690,7 @@ export class PageView {
     try {
       const { inputs, ...shape } = live.finish();
       outlines = shape.outlines;
-      stroke = this.#callbacks.onStroke(entry.id, { ...CURRENT_PEN, inputs, createdAt: Date.now(), erasures: null, radians: 0, ...style });
+      stroke = this.#callbacks.onStroke(entry.id, { ...version, inputs, createdAt: Date.now(), erasures: null, radians: 0, ...style });
     } catch (error) {
       live.cancel();
       this.#report(error);
@@ -671,8 +703,12 @@ export class PageView {
         entry.setWaiting(withEdit(entry.waiting, new Set(), [stroke]).strokes);
         entry.layers?.tiles.append(stroke, this.#visibleTiles(entry), false);
       }
-      if (outlines) this.#live.draw(outlines);
-      this.#live.clearSoon();
+      // 半透明的疊在一起會閃一下深色，所以立刻清掉。
+      if (isHighlighter(version)) this.#live.clear();
+      else {
+        if (outlines) this.#live.draw(outlines);
+        this.#live.clearSoon();
+      }
     } else this.#live.clear();
     this.#refreshVisible();
     this.#schedule();
@@ -687,7 +723,7 @@ export class PageView {
       const transform = this.#view.transform.ofPage(index), r = radius / transform.scale;
       const start = transform.toPage(from), end = transform.toPage(to);
       // 超出頁面的部分看不到，在頁面以外碰到時不可擦除。
-      if (!reachesPage(start, end, r)) return;
+      if (!reachesPage(start, end, r, paperOf(entry.page))) return;
       const change = this.#session.erase(entry.id, entry.strokes, start, end, r, mode);
       if (!change) return;
       // 判斷要逐點進行，形狀等到要畫的時候再算。
@@ -744,18 +780,35 @@ export class PageView {
 
   /** 選取只在同一頁，圈到好幾頁時取最多的那一頁。 */
   #finishLasso(path) {
+    const reach = this.#view.mmToScreen(MIN_LASSO_MM), [start] = path;
+    if (path.every((p) => Math.hypot(p.x - start.x, p.y - start.y) < reach) && this.#selectObjectAt(start)) return;
     let best = { pageId: this.currentPageId, ids: [] };
     this.#entries.forEach((entry, index) => {
       if (!entry.strokes?.length) return;
       const transform = this.#view.transform.ofPage(index), loop = path.map((p) => transform.toPage(p));
-      if (!loop.some((p) => reachesPage(p, p, 1))) return;
+      if (!loop.some((p) => reachesPage(p, p, 1, paperOf(entry.page)))) return;
       // 看不見的（資料損毀或不認得筆刷）選了也不知道是什麼。
       const visible = entry.strokes.filter((s) => this.#measure(s));
-      const ids = lassoSelect(visible, loop, this.zoom);
+      const ids = lassoSelect(visible, loop, this.zoom, paperOf(entry.page));
       if (ids.length > best.ids.length) best = { pageId: entry.id, ids };
     });
     this.setSelection(best);
     this.#call('onLasso', best.pageId, best.ids);
+  }
+
+  /** 點一下選圖片。沒有點到時為 false，選取不變。 */
+  #selectObjectAt(p) {
+    const index = this.#view.pageAt(p), entry = index === null ? null : this.#entries[index];
+    const object = entry && objectAt(entry.objects, this.#view.transform.ofPage(index).toPage(p));
+    if (!object) return false;
+    this.setSelection({ pageId: entry.id, ids: [], objectId: object.id });
+    this.#call('onLasso', entry.id, [], object.id);
+    return true;
+  }
+
+  #selectedObject() {
+    const { pageId, objectId } = this.#selection ?? {};
+    return this.#find(pageId)?.objects.find((it) => it.id === objectId) ?? null;
   }
 
   #selectedStrokes() {
@@ -765,6 +818,8 @@ export class PageView {
 
   #updateSelection(pageId) {
     if (this.#selection?.pageId !== pageId) return;
+    const object = this.#selectedObject();
+    if (object) { this.#selection.bounds = objectBounds(object); return; }
     const strokes = this.#selectedStrokes();
     try { this.#selection.bounds = strokes.length ? strokesBounds(strokes) : null; } catch { this.#selection.bounds = null; }
   }
@@ -782,12 +837,13 @@ export class PageView {
   #startDrag(id, start, isFinger) {
     const found = this.#frame(), handle = found && handleAt(found.frame, start);
     if (!handle) return false;
-    const strokes = this.#selectedStrokes(), { bounds, pageId } = this.#selection;
+    const strokes = this.#selectedStrokes(), object = this.#selectedObject(), { bounds, pageId } = this.#selection;
     const size = { width: bounds.right - bounds.left, height: bounds.bottom - bounds.top };
     this.#drag = {
       ...found, id, isFinger, start, handle, pageId, hasMoved: false, similarity: null,
       kind: handle === 'move' || handle === 'rotate' ? handle : 'scale',
-      scales: scaleLimits(strokes.map((s) => s.widthMicrometers), size), turned: selectionAngle(strokes),
+      scales: object ? objectScaleLimits(object) : scaleLimits(strokes.map((s) => s.widthMicrometers), size, paperOf(this.#find(pageId).page)),
+      turned: object ? object.radians : selectionAngle(strokes),
     };
     return true;
   }
@@ -812,7 +868,11 @@ export class PageView {
   #endDrag() {
     const drag = this.#drag;
     this.#drag = null;
-    if (!drag.hasMoved) return;
+    if (!drag.hasMoved) {
+      // 只是點一下時，改選疊在上面的另一張。
+      if (drag.handle === 'move' && this.#selection?.objectId != null) this.#selectObjectAt(drag.start);
+      return;
+    }
     // 外部會先放到新的位置，再收掉預覽，全部完成才重畫。
     this.#batch(() => {
       this.#call('onSelectionDrag', 'end', drag.pageId, { kind: drag.kind, similarity: drag.similarity });
@@ -860,7 +920,7 @@ export class PageView {
       const next = { ...preview, entry, canvas: null };
       this.#paintPreview(next);
       // 沒有空間時仍顯示原本的筆跡，只移動外框。
-      if (next.canvas) this.#hide(entry, this.#selection.ids);
+      if (next.canvas) this.#hide(entry, this.#selection.ids, this.#selection.objectId);
       this.#preview = next;
     }
     this.#refreshVisible();
@@ -878,6 +938,8 @@ export class PageView {
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     ctx.setTransform(scale, 0, 0, scale, -left, -top);
+    const object = this.#selectedObject();
+    if (object) paintObjects(ctx, [object], this.#images.get);
     paintStrokes(ctx, strokes, this.#engine);
     Object.assign(canvas.style, { transformOrigin: '0 0', zIndex: 1, willChange: 'transform' });
     this.#stage.append(canvas);
@@ -890,9 +952,12 @@ export class PageView {
     this.#leaving = null;
   }
 
-  #hide(entry, ids) {
-    const area = entry.strokes?.filter((s) => (ids ?? entry.hidden)?.has(s.id)).reduce((all, s) => union(all, this.#measure(s)), null);
+  #hide(entry, ids, objectId = null) {
+    const strokesArea = entry.strokes?.filter((s) => (ids ?? entry.hidden)?.has(s.id)).reduce((all, s) => union(all, this.#measure(s)), null) ?? null;
+    const object = entry.objects.find((it) => it.id === (objectId ?? entry.hiddenObject));
+    const area = object ? union(strokesArea, objectBounds(object)) : strokesArea;
     entry.setHidden(ids);
+    entry.hiddenObject = objectId;
     if (area) entry.layers?.tiles.invalidate(area);
   }
 
@@ -905,6 +970,24 @@ export class PageView {
     let bounds = this.#bounds.get(stroke);
     if (bounds === undefined) this.#bounds.set(stroke, bounds = outlineBounds(this.#engine.outlines(stroke) ?? []));
     return bounds;
+  }
+
+  #changeObjects(entry, removed, added) {
+    const ids = new Set([...removed, ...added].map((it) => it.id));
+    const gone = entry.objects.filter((it) => ids.has(it.id));
+    entry.objects = inDrawingOrder([...entry.objects.filter((it) => !ids.has(it.id)), ...added]);
+    for (const it of [...gone, ...added]) entry.layers?.tiles.invalidate(objectBounds(it));
+    this.#updateSelection(entry.id);
+  }
+
+  /** 解碼好了，重畫用到它的地方。 */
+  #onImage(isSame) {
+    if (this.#isDestroyed) return;
+    for (const { page, objects, layers } of this.#entries) {
+      if (isSame(page.pdf)) layers?.tiles.invalidate();
+      for (const it of objects) if (isSame(it)) layers?.tiles.invalidate(objectBounds(it));
+    }
+    this.#schedule();
   }
 
   /** 換上 withEdit 的結果，並標出要重畫的地方。 */
@@ -1028,7 +1111,7 @@ export class PageView {
         this.#releaseLayers(entry);
         if (this.#leaving?.entry === entry) this.#dropLeaving();
         const isKept = Math.abs(index - current) <= KEPT_PAGES || entry.id === this.#selection?.pageId;
-        if (!isKept && entry.strokes && !this.#pen) { entry.setStrokes(null); entry.isPrepared = false; entry.isRequested = false; }
+        if (!isKept && entry.strokes && !this.#pen) { entry.setStrokes(null); entry.objects = []; entry.isPrepared = false; entry.isRequested = false; }
         return;
       }
       const isNew = !entry.layers;
@@ -1042,6 +1125,7 @@ export class PageView {
         queueMicrotask(() => { if (!this.#isDestroyed && !entry.strokes) this.#call('onLoadPage', entry.id); });
       }
     });
+    this.#images.retain([...near].flatMap((entry) => [entry.page.pdf, ...entry.objects]));
     for (const shown of [this.#preview, this.#leaving]) if (shown?.canvas) this.#placePreview(shown, shownTransform);
     this.#renderOverlay();
   }
@@ -1068,6 +1152,47 @@ export class PageView {
     });
   }
 
+  /** 筆在螢幕上時不解析也不畫 PDF。 */
+  #isPaused = () => this.#pen !== null && !this.#isDestroyed;
+
+  #isSharpening = false;
+
+  /** 放大之後底圖會模糊，停下來時把看得到的部分依目前的比例再畫一次。一次一頁，畫好前沿用舊的。 */
+  async #sharpen() {
+    if (this.#isSharpening) return;
+    const { renderedScale: scale, viewport, visiblePages: { first, last } } = this.#view;
+    for (let index = first; index <= last; index++) {
+      const entry = this.#entries[index], image = entry?.page.pdf && entry.layers ? this.#images.get(entry.page.pdf) : null;
+      if (!image) continue;
+      const whole = pdfAreaOf(entry.page, image.points), wide = whole.right - whole.left, high = whole.bottom - whole.top;
+      if (scale * wide <= image.width * SHARP_ENOUGH) continue;
+      const transform = this.#view.transform.ofPage(index), from = transform.toPage({ x: 0, y: 0 }), to = transform.toPage({ x: viewport.width, y: viewport.height });
+      const seen = intersect(intersect({ left: from.x, top: from.y, right: to.x, bottom: to.y }, paperRect(paperOf(entry.page))) ?? NOWHERE, whole);
+      const old = entry.detail;
+      if (!seen || (old?.scale === scale && ['left', 'top'].every((side) => old.area[side] <= seen[side]) && ['right', 'bottom'].every((side) => old.area[side] >= seen[side]))) continue;
+      // 多畫一點，稍微捲動時不必重畫。
+      const area = intersect(inflate(seen, viewport.height / scale / 8), whole);
+      const part = { left: (area.left - whole.left) / wide, top: (area.top - whole.top) / high, right: (area.right - whole.left) / wide, bottom: (area.bottom - whole.top) / high };
+      this.#isSharpening = true;
+      try {
+        const sharp = await decodeSource(entry.page.pdf, (id) => this.#callbacks.readFile(id), MAX_DETAIL_PIXELS, { area: part, scale: (scale * wide) / image.points.width, isPaused: this.#isPaused });
+        if (this.#isDestroyed || !entry.layers || this.#images.get(entry.page.pdf) !== image) sharp.close();
+        else {
+          entry.detail?.image.close();
+          entry.detail = { image: sharp, area, scale };
+          entry.layers.tiles.invalidate(area);
+        }
+      } catch (error) {
+        console.error('PDF 沒有畫清楚', error);
+        return; // 粗略的仍然看得到，下次停下來再試
+      } finally {
+        this.#isSharpening = false;
+      }
+      this.#schedule();
+      return;
+    }
+  }
+
   #timeLimit() {
     const deadline = performance.now() + WORK_MILLIS;
     return () => performance.now() >= deadline;
@@ -1090,6 +1215,7 @@ export class PageView {
     if (quiet > 0) { this.#later('quiet', quiet, () => {}); return false; }
     // 捲動途中只顧看得到的。
     if (this.#motion || this.#gestures.isMoving) return false;
+    this.#sharpen();
     return this.#prefetch(isLate);
   }
 
@@ -1157,7 +1283,8 @@ export class PageView {
     const omitted = strokes.filter((s) => this.#engine.outlines(s) === null).length;
     if (omitted && !entry.hasReported) {
       entry.hasReported = true;
-      this.#report(new Error(`這一頁有 ${omitted} 筆無法顯示，資料仍然保留`));
+      // 不是操作失敗，isNotice 讓介面直接顯示這句話。
+      this.#report(Object.assign(new Error(`這一頁有 ${omitted} 筆無法顯示，資料仍然保留`), { isNotice: true }));
     }
     return true;
   }
@@ -1183,6 +1310,7 @@ export class PageView {
     createCanvas: (width, height, isUrgent) => this.#createCanvas(width, height, isUrgent, { alpha: false }),
     releaseCanvas: (canvas) => this.#releaseCanvas(canvas),
     boundsOf: (stroke) => this.#bounds.get(stroke),
+    imageOf: (source) => this.#images.get(source),
     onRestored: () => this.#schedule(),
   };
 
@@ -1227,6 +1355,8 @@ export class PageView {
   #releaseLayers(entry) {
     entry.layers?.release();
     entry.layers = null;
+    entry.detail?.image.close();
+    entry.detail = null;
   }
 
   // ---- 通知外部 ----
