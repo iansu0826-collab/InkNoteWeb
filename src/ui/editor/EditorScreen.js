@@ -8,12 +8,10 @@ import { h } from '../library/dom.js'
 import { askPaper } from './paper.js'
 import { readOnlyReason } from '../library/model.js'
 import { hexOf } from './color.js'
-import { exportArchive, exportImage, exportPdf } from './exporting.js'
+import { exportNotebook } from '../export/flow.js'
 import { askCrop, pickFile, prepareImage } from './images.js'
 import { importPdf } from './pdf.js'
-import { askText } from './text.js'
-import { measureText } from '../../engine/text.js'
-import { decodeText, encodeText, layOutText, wrapped } from '../../edit/text.js'
+import { mountTyping } from './typing.js'
 import { askPart } from './parts.js'
 import { highlighterColorFor, sampleColor } from './sample.js'
 import { askName, confirm } from '../library/dialogs.js'
@@ -73,6 +71,7 @@ export function mountEditor(host, { controller, onBack, engine }) {
   const back = iconButton('back', '回到筆記清單', leave)
   const name = h('h1', { class: 'editor-name' })
   const tools = {
+    text: iconButton('text', '文字', () => press('text')),
     pen: iconButton('pen', '筆', () => press('pen')),
     highlighter: iconButton('highlighter', '螢光筆', () => press('highlighter')),
     eraser: iconButton('eraser', '橡皮擦', () => press('eraser')),
@@ -90,7 +89,7 @@ export function mountEditor(host, { controller, onBack, engine }) {
   const widthSlots = h('div', { class: 'editor-slots', role: 'group', 'aria-label': '常用粗細' })
   const undo = iconButton('undo', '復原', () => quiet(controller.undo()))
   const redo = iconButton('redo', '重做', () => quiet(controller.redo()))
-  const pagesButton = iconButton('pages', '頁面預覽', openOverview)
+  const pagesButton = iconButton('pages', '頁面預覽', () => openOverview())
   const plus = iconButton('plus', '插入', openInsert)
   const styleButton = iconButton('style', '頁面底紋', chooseStyle)
   const more = iconButton('more', '更多', openMore)
@@ -98,7 +97,7 @@ export function mountEditor(host, { controller, onBack, engine }) {
   const bar = h('header', { class: 'editor-bar' },
     h('div', { class: 'editor-title' }, back, name),
     h('div', { class: 'editor-tools', role: 'toolbar', 'aria-label': '書寫工具' },
-      tools.pen, tools.highlighter, tools.eraser, tools.lasso, tools.part, separator(), colorSlots, separator(),
+      tools.text, tools.pen, tools.highlighter, tools.eraser, tools.lasso, tools.part, separator(), colorSlots, separator(),
       undo, redo, separator(), tools.shapes, tools.circuits, separator(), widthSlots),
     h('div', { class: 'editor-actions' }, plus, pagesButton, styleButton, more))
 
@@ -123,13 +122,14 @@ export function mountEditor(host, { controller, onBack, engine }) {
   // 不能貼上時也保留位置，否則按下複製後按鈕會移動，連按兩下可能變成剪下。
   const strokeButtons = [
     textButton('複製', () => quiet(controller.selectionCopy())), textButton('剪下', () => quiet(controller.selectionCut())), pasteInBar, styleOfSelection,
+    textButton('匯出', () => { const { pageId, ids } = controller.state.selection; exportNotebook(controller, { selection: { pageId, ids } }) }),
   ]
   const cropButton = textButton('裁切', cropImage)
-  const editTextButton = textButton('編輯', editText)
+  const editTextButton = textButton('編輯', () => quiet(controller.editSelectedText()))
   const imageButtons = [cropButton, editTextButton, textButton('再製', () => quiet(controller.duplicateObject())), toFront, toBack]
   const selectionBar = h('div', { class: 'floating-bar editor-selection', role: 'toolbar' },
     h('div', { class: 'floating-items' }, ...strokeButtons.slice(0, 3), ...imageButtons,
-      textButton('刪除', () => quiet(controller.selectionDelete())), styleOfSelection, angleButton),
+      textButton('刪除', () => quiet(controller.selectionDelete())), styleOfSelection, angleButton, strokeButtons.at(-1)),
     textButton('取消', () => controller.clearSelection()))
   const pasteButton = h('button', { type: 'button', class: 'button editor-paste', text: '貼上', on: { click: () => quiet(controller.paste()) } })
   const hint = h('div', { class: 'editor-hint', role: 'status', text: '畫圈選取筆跡' })
@@ -138,6 +138,8 @@ export function mountEditor(host, { controller, onBack, engine }) {
   const main = h('div', { class: 'editor-main' }, bar, stage)
   const root = h('div', { class: 'editor' }, main)
   for (const node of [slowNotice, errorNotice, readOnlyNotice, selectionBar, suggestionBar, pasteButton, hint]) node.hidden = true
+
+  const typing = mountTyping(stage, { controller, onStyle: (text) => setPrefs({ text }) })
 
   // ---- 動作 ----
 
@@ -195,6 +197,7 @@ export function mountEditor(host, { controller, onBack, engine }) {
     const button = colorSlots.children[index]
     const color = slotsOf(prefs, controller.state.tool).colors[index]
     if (!button) return
+    if (controller.state.tool === 'text') { typing.setColor(color); return }
     pressSlot(button, index, { color }, '調整常用色', (style, isHighlighter, change) => colorSlotPanel(style, isHighlighter, change,
       () => pickColor((picked) => change({ color: isHighlighter ? highlighterColorFor(picked, prefs.highlighter.color) : picked }))))
   }
@@ -257,9 +260,9 @@ export function mountEditor(host, { controller, onBack, engine }) {
   async function openInsert() {
     closePanel()
     const run = await openMenu(plus, [
+      { label: '拍照', value: () => insertImage({ camera: true }) },
       { label: '圖片…', value: insertImage },
       { label: 'PDF…', value: () => importPdf(root, controller, quiet) },
-      { label: '文字…', value: insertText },
     ])
     run?.()
   }
@@ -267,7 +270,7 @@ export function mountEditor(host, { controller, onBack, engine }) {
   function changeToolbar() {
     openDialog({
       title: '工具列設定',
-      body: toolbarSettings(prefs, (part) => { setPrefs(part); render() }),
+      body: toolbarSettings(prefs, (part) => { setPrefs(part); controller.setRecognition({ scribble: prefs.scribble }); render() }),
       actions: [{ label: '完成', kind: 'primary' }],
     })
   }
@@ -287,18 +290,15 @@ export function mountEditor(host, { controller, onBack, engine }) {
       ...zoomItems,
       { label: '工具列設定…', value: changeToolbar },
       null,
-      { label: '匯出 PDF', value: () => exportPdf(controller) },
-      { label: '這一頁匯出 PNG', value: () => exportImage(controller, 'image/png') },
-      { label: '這一頁匯出 JPG', value: () => exportImage(controller, 'image/jpeg') },
-      { label: '匯出筆記檔（.inknote）', value: () => exportArchive(controller) },
+      { label: '匯出…', value: () => exportNotebook(controller, { onPick: (pageIds) => openOverview(pageIds) }) },
       null,
       { label: '書寫診斷', value: showInputReport },
     ])
     run?.()
   }
 
-  async function insertImage() {
-    const file = await pickFile(root, 'image/*')
+  async function insertImage(options) {
+    const file = await pickFile(root, 'image/*', options)
     let image
     try {
       image = await prepareImage(file)
@@ -308,23 +308,6 @@ export function mountEditor(host, { controller, onBack, engine }) {
       return
     }
     quiet(controller.insertImage(image))
-  }
-
-  /** 重新換行。width 是文字框的寬，頁面單位。 */
-  const placed = (content, width) => {
-    const next = wrapped(content, width, measureText)
-    return { text: encodeText(next), width, height: layOutText(next, measureText).height }
-  }
-
-  async function insertText() {
-    const answer = await askText()
-    if (!answer?.content.text.trim()) return
-    quiet(controller.insertText((paper) => {
-      // 字很少時文字框跟著變窄，多留一點才不會因為誤差又換行。
-      const most = Math.round(paper.width * 0.6)
-      const widest = Math.ceil(layOutText(wrapped(answer.content, most, measureText), measureText).width) + 2
-      return placed(answer.content, Math.max(50, Math.min(most, widest)))
-    }))
   }
 
   async function chooseTemplate() {
@@ -359,22 +342,9 @@ export function mountEditor(host, { controller, onBack, engine }) {
 
   async function insertPart() {
     closePanel()
-    const lines = await askPart()
-    if (!lines) return
+    const part = await askPart()
     // 用一般的筆的粗細與顏色，不用螢光筆的。
-    controller.setPenStyle(prefs.pen)
-    quiet(controller.insertPart(lines))
-  }
-
-  async function editText() {
-    const object = controller.selectedText
-    if (!object) return
-    const content = decodeText(object.text)
-    const answer = await askText({ content, width: object.width })
-    if (!answer) return
-    if (!answer.content.text.trim()) quiet(controller.changeText(null))
-    // 沒有修改時不重新換行。
-    else if (answer.content !== content || answer.width !== object.width) quiet(controller.changeText(placed(answer.content, answer.width)))
+    if (part) quiet(controller.insertPart(part, prefs.pen))
   }
 
   async function cropImage() {
@@ -442,7 +412,8 @@ export function mountEditor(host, { controller, onBack, engine }) {
 
   // ---- 頁面預覽 ----
 
-  function openOverview() {
+  /** chosen 是一開始就選取的頁面。 */
+  function openOverview(chosen = null) {
     if (overview) return
     closePanel()
     controller.dismissSuggestions()
@@ -453,6 +424,7 @@ export function mountEditor(host, { controller, onBack, engine }) {
     overview = mountOverview(root, {
       controller,
       engine: enginePromise,
+      chosen,
       onClose(pageId) {
         overview.destroy()
         overview = null
@@ -476,6 +448,7 @@ export function mountEditor(host, { controller, onBack, engine }) {
     const { state } = controller
     const { notebook, pages, currentPageId, zoom, tool, canUndo, canRedo, readOnly } = state
     setText(name, notebook?.name ?? '')
+    setPressed(tools.text, tool === 'text')
     setPressed(tools.pen, tool === 'pen')
     setPressed(tools.highlighter, tool === 'highlighter')
     setPressed(tools.eraser, isEraser(tool))
@@ -501,19 +474,23 @@ export function mountEditor(host, { controller, onBack, engine }) {
     overview?.update()
   }
 
+  /** 打字途中換顏色、復原時，不可搶走輸入欄位的焦點。 */
+  const keepTyping = (event) => { if (controller.state.typing) event.preventDefault() }
+  for (const button of [undo, redo]) button.addEventListener('mousedown', keepTyping)
+
   function renderSlots(tool) {
     const { key, style, colors, widths } = slotsOf(prefs, tool)
     const fill = (box, values, run) => {
       if (box.children.length === values.length) return
       closePanel()
       box.replaceChildren(...values.map((_, index) =>
-        h('button', { type: 'button', class: 'icon-button editor-slot', on: { click: () => run(index) } }, h('span'))))
+        h('button', { type: 'button', class: 'icon-button editor-slot', on: { mousedown: keepTyping, click: () => run(index) } }, h('span'))))
     }
     const name = key === 'highlighter' ? '螢光筆' : ''
     fill(colorSlots, colors, pressColor)
     colors.forEach((color, index) => {
       const button = colorSlots.children[index]
-      setPressed(button, tool === key && color === style.color)
+      setPressed(button, tool === 'text' ? color === controller.state.textStyle.format[2] : tool === key && color === style.color)
       button.setAttribute('aria-label', `${name}常用色 ${index + 1}，${hexOf(color)}`)
       button.firstChild.className = 'color-dot'
       button.firstChild.style.background = cssColor(color | (0xff << 24))
@@ -596,6 +573,9 @@ export function mountEditor(host, { controller, onBack, engine }) {
     frame ||= requestAnimationFrame(() => { frame = 0; render() })
   }
   controller.addEventListener('change', scheduleRender, { signal })
+  // 打字的欄位要立刻更新，才能在同一次觸碰裡取得焦點，捲動時也不會慢一格。
+  controller.addEventListener('change', () => typing.update(controller.state), { signal })
+  controller.addEventListener('scribbled', ({ count }) => toast(`已塗掉 ${count} 筆，按「復原」可以放回來`), { signal })
   controller.addEventListener('failed', ({ error }) => toast(error?.isNotice ? error.message : '剛才的操作沒有完成，請再試一次'), { signal })
 
   // ---- 書寫中忽略手掌 ----
@@ -690,7 +670,9 @@ export function mountEditor(host, { controller, onBack, engine }) {
 
   controller.setPenStyle(prefs.pen)
   controller.setEraserSize(prefs.eraserMm)
-  controller.setRecognition({ shapes: prefs.shapes, circuits: prefs.circuits })
+  controller.setTextFormat(() => prefs.text.format)
+  controller.setTextAlign(prefs.text.align)
+  controller.setRecognition({ shapes: prefs.shapes, circuits: prefs.circuits, scribble: prefs.scribble })
   // 一律從筆開始，避免一打開就誤擦。
   controller.setTool('pen')
   window.addEventListener('resize', scheduleRender, { signal })
@@ -707,6 +689,7 @@ export function mountEditor(host, { controller, onBack, engine }) {
       timers.forEach(clearTimeout)
       cancelAnimationFrame(frame)
       hideToast()
+      typing.destroy()
       root.remove()
     },
   }

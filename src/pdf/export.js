@@ -5,7 +5,7 @@
 // omittedImages 是讀不出來而沒有放進去的圖片與匯入的 PDF。最後一次任何一個不是 0 時，呼叫端必須告訴使用者。
 //
 // 取消時丟出 signal.reason（預設是 AbortError）。
-import { A4, paperOf, paperRect, pdfAreaOf, samePaper } from '../core/paper.js';
+import { A4, changedPaper, paperOf, paperRect, pdfAreaOf, samePaper } from '../core/paper.js';
 import { UNITS_PER_MM } from '../core/units.js';
 import { shownColor, splitLayers } from '../core/pens.js';
 import { FULL_CROP } from '../edit/objects.js';
@@ -15,8 +15,6 @@ import { DOT_COLOR, DOT_DIAMETER, LINE_COLOR, LINE_WIDTH, pagePattern, visibleMa
 
 /** 一個頁面單位等於幾 pt（1/72 吋）。 */
 const SCALE = 72 / 25.4 / UNITS_PER_MM;
-/** 匯入的 PDF 是 300 dpi，一個頁面單位等於幾個像素。 */
-const PIXELS_PER_UNIT = 300 / 254;
 const CHUNK_LENGTH = 1 << 16;
 /** 連續計算這麼久就讓出一次，畫面才不會卡住，也才收得到取消。 */
 const SLICE_MILLIS = 12;
@@ -33,10 +31,13 @@ function num(value) {
   return value < 0 && scaled > 0 ? `-${text}` : text;
 }
 
-/** objectsOf(pageId) 與 fileOf(fileId) 省略時沒有圖片。匯入的 PDF 是 300 dpi 的圖片，與三星版相同。renderPart 只在測試時換掉。 */
-export async function exportPdf({ name, pages, strokesOf, objectsOf = async () => [], fileOf, engine, onProgress, signal, renderPart = writePdfPart }) {
+/**
+ * objectsOf(pageId) 與 fileOf(fileId) 省略時沒有圖片。匯入的 PDF 是 dpi 的圖片，與三星版相同。
+ * paper 是改用的紙張，見 core/paper.js 的 changedPaper，null 時維持每一頁的大小。renderPart 只在測試時換掉。
+ */
+export async function exportPdf({ name, pages, strokesOf, objectsOf = async () => [], fileOf, engine, onProgress, signal, paper: chosenPaper = null, dpi = 300, renderPart = writePdfPart }) {
   if (pages.length === 0) throw new Error('沒有可以匯出的頁面');
-  const file = new PdfFile();
+  const file = new PdfFile(), pixelsPerUnit = dpi / 254;
   const [catalog, tree, info] = [file.reserve(), file.reserve(), file.reserve()];
   const pageIds = [];
   let omittedStrokes = 0, omittedImages = 0;
@@ -71,7 +72,7 @@ export async function exportPdf({ name, pages, strokesOf, objectsOf = async () =
     if (page.pdf) {
       const part = await partOf(page.pdf, (points) => {
         const whole = pdfAreaOf(page, points), shown = shownPart(whole, paperOf(page));
-        return shown && { area: shown, scale: ((whole.right - whole.left) / points.width) * PIXELS_PER_UNIT };
+        return shown && { area: shown, scale: ((whole.right - whole.left) / points.width) * pixelsPerUnit };
       });
       if (part?.id) {
         const whole = pdfAreaOf(page, part.points), [width, height] = [whole.right - whole.left, whole.bottom - whole.top], { area } = part;
@@ -84,7 +85,7 @@ export async function exportPdf({ name, pages, strokesOf, objectsOf = async () =
       signal?.throwIfAborted();
       if (object.kind === 'pdf') {
         const { crop } = object;
-        const part = await partOf(object, (points) => ({ area: crop, scale: (object.width / (crop.right - crop.left) / points.width) * PIXELS_PER_UNIT }));
+        const part = await partOf(object, (points) => ({ area: crop, scale: (object.width / (crop.right - crop.left) / points.width) * pixelsPerUnit }));
         if (!part?.id) continue;
         pictures.push(imageContent({ ...object, crop: FULL_CROP }, `I${part.id}`));
         used.add(part.id);
@@ -98,14 +99,15 @@ export async function exportPdf({ name, pages, strokesOf, objectsOf = async () =
     const { highlights, pens } = splitLayers(strokes);
     const layerId = highlights.length ? await writeHighlights({ strokes: highlights, paper: paperOf(page), engine, signal, file, omit: (count) => { omittedStrokes += count; } }) : null;
     if (layerId) states.set('HM', '<< /BM /Multiply >>');
+    const target = chosenPaper && changedPaper(paperOf(page), chosenPaper);
     const content = await deflate(async (write) => {
-      omittedStrokes += await writePage({ page, strokes: pens, pictures: pictures.join(''), background, layerId, engine, signal, write, states, file });
+      omittedStrokes += await writePage({ page, target, strokes: pens, pictures: pictures.join(''), background, layerId, engine, signal, write, states, file });
     });
     const contentId = file.reserve();
     file.stream(contentId, '/Filter /FlateDecode', content);
     const resources = resourceList(states);
     const id = file.reserve();
-    const paper = paperOf(page), xObjects = [...(layerId ? [`/HL ${layerId} 0 R`] : []), ...[...used].map((it) => `/I${it} ${it} 0 R`)];
+    const paper = target?.paper ?? paperOf(page), xObjects = [...(layerId ? [`/HL ${layerId} 0 R`] : []), ...[...used].map((it) => `/I${it} ${it} 0 R`)];
     file.object(id, `<< /Type /Page /Parent ${tree} 0 R${samePaper(paper, A4) ? '' : ` /MediaBox [0 0 ${sizeText(paper)}]`} /Contents ${contentId} 0 R`
       + ' /Group << /S /Transparency /CS /DeviceRGB >>'
       + ` /Resources << /ExtGState << ${resources} >>${xObjects.length ? ` /XObject << ${xObjects.join(' ')} >>` : ''} >> >>`);
@@ -135,9 +137,14 @@ function shownPart(whole, paper) {
 const sizeText = ({ width, height }) => [width, height].map((length) => (length * SCALE).toFixed(4)).join(' ');
 
 /** 回傳沒有畫出來的筆數。 */
-async function writePage({ page, strokes, pictures, background, layerId, ...tools }) {
+async function writePage({ page, target, strokes, pictures, background, layerId, ...tools }) {
   const paper = paperOf(page);
-  let text = `${SCALE.toFixed(8)} 0 0 ${(-SCALE).toFixed(8)} 0 ${(paper.height * SCALE).toFixed(4)} cm\n`;
+  let text = `${SCALE.toFixed(8)} 0 0 ${(-SCALE).toFixed(8)} 0 ${((target?.paper ?? paper).height * SCALE).toFixed(4)} cm\n`;
+  if (target) {
+    const { scale, dx, dy } = target.by, n = (value) => value.toFixed(6);
+    // 紙張變大時，原本在頁面外的內容仍然看不到。
+    text += `${n(scale)} 0 0 ${n(scale)} ${n(dx)} ${n(dy)} cm\n0 0 ${paper.width} ${paper.height} re W n\n`;
+  }
   text += background + patternContent(page.style, paper) + pictures;
   if (layerId) text += 'q\n/HM gs\n/HL Do\nQ\n';
   return writeStrokes(strokes, text, { ...tools, paper });

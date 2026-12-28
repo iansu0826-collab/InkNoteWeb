@@ -203,8 +203,8 @@ export function storageState(status) {
 
 export const isNearlyFull = ({ usage, quota }) => quota > 0 && usage / quota > 0.9
 
-/** 按「稍後」之後多久再提醒。 */
-export const SNOOZE_MILLIS = { home: 7 * 86_400_000, export: 86_400_000 }
+/** 按「稍後」之後多久再提醒。安裝教學的不存起來，下次打開 App 就會再顯示。 */
+export const SNOOZE_MILLIS = { home: Infinity, export: 86_400_000 }
 
 /**
  * 頂端最多只顯示一條提醒。
@@ -212,15 +212,16 @@ export const SNOOZE_MILLIS = { home: 7 * 86_400_000, export: 86_400_000 }
  * 沒有從主畫面開啟的優先，因為 Safari 與主畫面的資料是分開的，愈早知道愈好。
  *
  * @param {{home?: number, export?: number}} snoozed 各自在什麼時候按了「稍後」。
+ * @param {boolean} canInstall 是 iPad 或 iPhone，可以加到主畫面。
  */
-export function topNotice({ snapshot, status, snoozed, now }) {
+export function topNotice({ snapshot, status, snoozed, canInstall, now }) {
   const isQuiet = (kind) => {
     const elapsed = now - (snoozed[kind] ?? -Infinity)
     // 時鐘往回調時仍要提醒。
     return elapsed >= 0 && elapsed < SNOOZE_MILLIS[kind]
   }
-  if (status && !status.standalone && !isQuiet('home')) {
-    return { kind: 'home', text: '請先加到主畫面再開始寫。在瀏覽器裡寫的筆記，不會出現在主畫面的 InkNote。' }
+  if (canInstall && status && !status.standalone && !isQuiet('home')) {
+    return { kind: 'home', title: '把 InkNote 加到主畫面', text: '這樣可以全螢幕書寫、沒有網路也能用，系統也比較不會清掉筆記。請先加到主畫面再開始寫：在瀏覽器裡寫的筆記，不會出現在主畫面的 InkNote。' }
   }
   const summary = exportSummary(snapshot, now)
   if (summary && !isQuiet('export')) return { kind: 'export', text: `${summary.text}筆記只存在這台裝置上。` }
@@ -231,16 +232,17 @@ const REASONS = {
   damaged: '檔案不完整或已經損毀。現有的筆記沒有受到影響。',
   newer: '檔案由較新版本的 InkNote 產生，請先更新。',
   quota: '儲存空間不足。',
-  goodnotes: '不是 Goodnotes 的檔案，或裡面有不認得的內容。可以改在 Goodnotes 匯出 PDF，再到筆記的「更多」選「插入 PDF…」。',
+  goodnotes: '不是 Goodnotes 的檔案，或裡面有不認得的內容。可以改在 Goodnotes 匯出 PDF，再到筆記的「＋」選「PDF…」。',
 }
 
 /** 匯入 Goodnotes 之後要告訴使用者的話，見 goodnotes/convert.js。沒有差別時是空字串。 */
-export function goodnotesReport(lost, { pencil = 0, width = 0 }) {
+export function goodnotesReport(lost, { pencil = 0, width = 0, order = 0 }) {
   const missing = Object.entries(lost).map(([what, count]) => `${what} ${count} 個`)
   return [
     ...(missing.length > 0 ? [`沒有轉換：${missing.join('、')}。`] : []),
     ...(pencil > 0 ? [`${pencil} 筆鉛筆變成實心的線。`] : []),
     ...(width > 0 ? [`${width} 筆的粗細變化比較平緩。`] : []),
+    ...(order > 0 ? [`${order} 筆原本被圖片蓋住的筆跡會顯示在圖片上面。`] : []),
   ].join('')
 }
 

@@ -7,7 +7,9 @@ import { mountLibrary } from '../ui/library/LibraryScreen.js';
 import { mountEditor } from '../ui/editor/EditorScreen.js';
 import { readArchive, writeArchive } from '../format/archive.js';
 import { requestPersistence, storageStatus } from './storage.js';
-import { exportNotebookFile } from '../ui/editor/exporting.js';
+import { prepareImage } from '../ui/editor/images.js';
+import { exportNotebook } from '../ui/export/flow.js';
+import { notebookImage, notebookPdf } from './notebook-export.js';
 import { openDialog, toast } from '../ui/dialog.js';
 
 const host = document.getElementById('app');
@@ -64,19 +66,24 @@ async function start() {
   // 清掉已經沒有使用的圖片，失敗不影響使用。
   store.collectFiles().catch((error) => console.warn('沒有清除不用的圖片', error));
 
-  async function exportArchive(id) {
-    const { name, revision } = await store.notebook(id);
-    let exported = revision;
-    await exportNotebookFile({
-      name,
-      async produce() {
-        const source = await store.exportSource(id);
-        if (source.original) return source.original;
-        exported = source.parsed.revision;
-        return writeArchive(source.parsed);
+  /** 清單上的一本筆記，匯出用的部分與 controller 相同，見 ui/export/flow.js。 */
+  async function exportFromLibrary(id) {
+    const [notebook, pages] = await Promise.all([store.notebook(id), store.pages(id)]);
+    const source = { name: notebook.name, pages, strokesOf: (pageId) => store.strokes(pageId), objectsOf: (pageId) => store.objects(pageId), fileOf: (fileId) => store.file(fileId), engine };
+    let exported = notebook.revision;
+    // 清單上匯出多半是為了備份。
+    await exportNotebook({
+      state: { notebook, pages, currentPageId: null },
+      exportPdf: (...options) => notebookPdf(source, ...options),
+      exportImage: (...options) => notebookImage(source, ...options),
+      async exportArchive() {
+        const { original, parsed } = await store.exportSource(id);
+        if (original) return original;
+        exported = parsed.revision;
+        return writeArchive(parsed);
       },
       markExported: () => store.markExported(id, exported),
-    });
+    }, { prefer: 'inknote' });
   }
 
   /** Goodnotes 的另外有 report，是要告訴使用者的話。 */
@@ -85,7 +92,7 @@ async function start() {
       const [{ convertGoodnotes }, { inspectPdf }, { goodnotesReport }] = await Promise.all([
         import('../goodnotes/convert.js'), import('../pdf/read.js'), import('../ui/library/model.js'),
       ]);
-      const { parsed, lost, notes } = await convertGoodnotes(file, { name: file.name.replace(/\.[^.]*$/, ''), countPages: async (bytes) => (await inspectPdf(bytes)).length });
+      const { parsed, lost, notes } = await convertGoodnotes(file, { name: file.name.replace(/\.[^.]*$/, ''), countPages: async (bytes) => (await inspectPdf(bytes)).length, prepareImage: (bytes) => prepareImage(new Blob([bytes])) });
       return { ...await store.importArchive(parsed, folderId, null), report: goodnotesReport(lost, notes) };
     }
     return store.importArchive(await readArchive(file), folderId, file);
@@ -122,7 +129,7 @@ async function start() {
     screen?.destroy();
     host.replaceChildren();
     leaveNotebook = async () => true;
-    return mountLibrary(host, { store, engine, onOpen: showEditor, onImport: importArchive, onReread: rereadOriginal, onExport: exportArchive, storageStatus, updates: window.inkNoteUpdate });
+    return mountLibrary(host, { store, engine, onOpen: showEditor, onImport: importArchive, onReread: rereadOriginal, onExport: exportFromLibrary, storageStatus, updates: window.inkNoteUpdate });
   });
 
   const showEditor = (notebookId) => show(async () => {

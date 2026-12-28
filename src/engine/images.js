@@ -88,6 +88,11 @@ export class ImageCache {
   }
 }
 
+/** image 可能只是那一頁的一部分，part 是佔整頁的比例（見 pdf/read.js 的 renderPdf）。 */
+const partOf = ({ left, top, right, bottom }, part = { left: 0, top: 0, right: 1, bottom: 1 }) => ({
+  left: left + (right - left) * part.left, top: top + (bottom - top) * part.top, right: left + (right - left) * part.right, bottom: top + (bottom - top) * part.bottom,
+});
+
 /** 畫出頁面的底圖 PDF，ctx 已設成頁面單位。detail 是另外畫清楚的一部分 { image, area }，area 是頁面單位。 */
 export function paintBackground(ctx, page, imageOf, detail = null) {
   const image = page.pdf ? imageOf(page.pdf) : null;
@@ -95,7 +100,7 @@ export function paintBackground(ctx, page, imageOf, detail = null) {
   ctx.save();
   ctx.imageSmoothingQuality = 'high';
   if (image) {
-    for (const { image: shown, area } of [{ image, area: pdfAreaOf(page, image.points) }, ...(detail ? [detail] : [])]) {
+    for (const { image: shown, area } of [{ image, area: partOf(pdfAreaOf(page, image.points), image.area) }, ...(detail ? [detail] : [])]) {
       ctx.drawImage(shown, area.left, area.top, area.right - area.left, area.bottom - area.top);
     }
   } else {

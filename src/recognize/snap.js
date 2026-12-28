@@ -77,6 +77,18 @@ export function snapDrawing(drawing, existing, reach = SNAP_REACH) {
   return snapped ? { lines: snapped, score: drawing.score, terminals: [] } : drawing;
 }
 
+/**
+ * area 附近可以接上的端點：元件懸空的引線、已經相接的交點，以及手寫電線的兩端。existing 與 snapDrawing 相同，手寫的線至少要
+ * handLength 才算電線。回傳 { points, isTaken(point, outward) }，isTaken 是沿著 outward 接到 point 時，引線會不會疊在既有的線上。
+ */
+export function endsIn(existing, area, handLength) {
+  const targets = new Surroundings(existing.map((it) => new ExistingStroke(it))).targetsIn(area, handLength);
+  return {
+    points: targets.nodes.map((it) => it.point),
+    isTaken: (point, outward) => targets.nodes.some((it) => isAt(it.point, point) && targets.isNodeTaken(it, outward)),
+  };
+}
+
 /** 頁面上既有的一筆。 */
 class ExistingStroke {
   #source;

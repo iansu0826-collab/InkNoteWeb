@@ -2,7 +2,7 @@
 import { cssColor } from '../core/pens.js';
 import { BOLD, ITALIC, TEXT_SCALE, decodeText, layOutText } from '../edit/text.js';
 
-const FAMILY = 'Roboto, system-ui, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif';
+export const FAMILY = 'Roboto, system-ui, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif';
 const fontOf = (pixels, style) => `${style & ITALIC ? 'italic ' : ''}${style & BOLD ? 'bold ' : ''}${pixels}px ${FAMILY}`;
 /** 量的時候用固定的大小再換算，任何比例下換行都相同。 */
 const MEASURED = 100;

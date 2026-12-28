@@ -5,7 +5,7 @@ import { loadImages } from '../../engine/images.js'
 import { paintPage } from '../../engine/paint.js'
 import { openDialog, openMenu, toast } from '../dialog.js'
 import { h } from '../library/dom.js'
-import { exportPdf } from './exporting.js'
+import { exportNotebook } from '../export/flow.js'
 import { deleteMessage } from './logic.js'
 import { EdgeScroll, moveOf, nearestCell, PageDrag, PageSelection } from './pageDrag.js'
 
@@ -40,10 +40,12 @@ const pause = () => new Promise((resolve) => setTimeout(resolve))
 
 /**
  * @param engine 可以是還在載入的 Promise。
+ * @param {number[]|null} [chosen] 一開始就選取的頁面，匯出時從縮圖選頁面用。
  * @param onClose 收到要捲到的頁面，沒有選時為 null。
  */
-export function mountOverview(host, { controller, engine, onClose }) {
+export function mountOverview(host, { controller, engine, chosen = null, onClose }) {
   const selection = new PageSelection()
+  if (chosen) selection.replaceWith(chosen)
   const items = new Map() // 頁面編號 → 縮圖的元素與狀態
   let isAlive = true
 
@@ -65,7 +67,7 @@ export function mountOverview(host, { controller, engine, onClose }) {
     move: button('移動…', () => move(selectedIds())),
     style: button('底紋', chooseStyle),
     paper: button('紙張…', choosePaper),
-    pdf: button('匯出 PDF', () => exportPdf(controller, selectedIds())),
+    share: button('匯出…', () => exportNotebook(controller, { chosenIds: selectedIds() })),
   }
   actions.style.setAttribute('aria-haspopup', 'menu')
   const footer = h('div', { class: 'overview-actions', role: 'toolbar', 'aria-label': '選取的頁面' }, ...Object.values(actions))
@@ -516,7 +518,7 @@ export function mountOverview(host, { controller, engine, onClose }) {
     redo.disabled = !canRedo
     undo.hidden = redo.hidden = addButton.hidden = readOnly
     footer.hidden = !selection.isActive
-    for (const action of Object.values(actions)) action.disabled = count === 0 || (readOnly && action !== actions.pdf)
+    for (const action of Object.values(actions)) action.disabled = count === 0 || (readOnly && action !== actions.share)
     // 選取全部時沒有地方可以移動。
     if (count === pages.length) actions.move.disabled = true
     draw()

@@ -205,6 +205,12 @@
   box-shadow: 0 0 0 1px #000;
   pointer-events: none;
 }
+/* 匯出面板 */
+.export-panel { display: grid; gap: 8px; }
+.export-choices { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.export-choice { padding-inline: 14px; }
+.export-choice[aria-pressed="true"] { background: var(--primary); color: var(--on-primary); }
+.export-panel .field > .is-danger-text { color: var(--error); }
 .export-progress { width: 100%; margin-top: 16px; accent-color: var(--primary); }
 
 /* ---- 頁面預覽 ---- */
@@ -311,12 +317,21 @@
 .crop-corner.is-se { right: -2px; bottom: -2px; border-left: 0; border-top: 0; }
 .crop-corner.is-sw { left: -2px; bottom: -2px; border-right: 0; border-top: 0; }
 
-/* 文字框 */
+/* 文字框。輸入欄位以頁面單位排版，再依畫布的比例縮放；--unit 是畫面上的 1 像素。 */
 .text-dialog { display: grid; gap: 12px; }
-.text-input { width: 100%; box-sizing: border-box; font: inherit; font-size: 16px; line-height: 1.5; resize: vertical; }
 .text-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .text-row select, .text-row input { min-height: var(--tap); }
 .text-row [aria-pressed='true'] { outline: 2px solid currentColor; }
+.typing-box { position: absolute; top: 0; left: 0; transform-origin: 0 0; outline: calc(1.5 * var(--unit, 1px)) dashed #1a73e8; outline-offset: calc(3 * var(--unit, 1px)); }
+.typing-input {
+  display: block; width: 100%; margin: 0; padding: 0; border: 0; outline: none; resize: none; overflow: hidden; border-radius: 0;
+  background: none; caret-color: #1a73e8; -webkit-user-select: text; user-select: text;
+}
+.typing-handle { position: absolute; top: 50%; left: 100%; width: calc(44 * var(--unit, 1px)); height: calc(44 * var(--unit, 1px)); margin: calc(-22 * var(--unit, 1px)) 0 0 calc(-19 * var(--unit, 1px)); touch-action: none; cursor: ew-resize; }
+.typing-handle::after { content: ''; position: absolute; inset: calc(15 * var(--unit, 1px)); border: calc(1.5 * var(--unit, 1px)) solid #1a73e8; border-radius: 50%; background: #fff; }
+.editor-typing-bar { top: 8px; left: 50%; translate: -50% 0; width: max-content; }
+.text-size { min-width: 2.2em; align-self: center; text-align: center; font-weight: 600; }
+.text-color { flex: none; align-self: center; width: 36px; height: 36px; margin: 0 6px; padding: 2px; border: 0; background: none; }
 
 /* 電路符號 */
 .part-list { max-height: 50vh; overflow-y: auto; }

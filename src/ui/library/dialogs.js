@@ -114,6 +114,26 @@ export const explainReadOnly = (notebook, signal) =>
     signal,
   })
 
+/** 加到主畫面的步驟，圖示與 Safari 的相同。 */
+function installSteps(hasNotebooks) {
+  const steps = [
+    hasNotebooks && ['up', '先把這裡的筆記匯出成 InkNote 檔。瀏覽器與主畫面的筆記互相看不到，之後才能帶過去。'],
+    ['share', '用 Safari 打開這個網頁，點「分享」。iPad 在右上角，iPhone 在下方；沒看到時先點「⋯」。'],
+    ['addHome', '往下找到「加入主畫面」並點它。沒看到時，先點「更多」或「編輯動作」。'],
+    ['toggle', '有「以網頁 App 開啟」時保持開啟，再點「加入」。'],
+    ['app', '之後都從主畫面的 InkNote 圖示打開。'],
+    hasNotebooks && ['down', '在那裡用「匯入筆記檔或 Goodnotes」，把剛才的檔案加進來。'],
+  ]
+  return h('ol', { class: 'install-steps' }, ...steps.filter(Boolean).map(([name, text]) => h('li', {}, icon(name), h('span', { text }))))
+}
+
+export const explainInstall = (hasNotebooks, signal) => openDialog({
+  title: '加到主畫面',
+  body: h('div', { class: 'storage-info' }, installSteps(hasNotebooks)),
+  actions: [{ label: '知道了', kind: 'primary', value: true }],
+  signal,
+})
+
 /** 資料保護的狀態，以及怎麼加到主畫面。 */
 export function explainStorage(status, hasNotebooks, signal) {
   const row = (isOk, title, text) =>
@@ -140,19 +160,7 @@ export function explainStorage(status, hasNotebooks, signal) {
       const text = isFull ? '空間快用完了，請刪除不需要的筆記，或清出裝置的空間。' : ''
       body.append(row(!isFull, `已使用 ${byteLabel(status.usage)}`, text))
     }
-    if (!status.standalone) {
-      const steps = [
-        hasNotebooks && '先把這裡的筆記逐本匯出，之後才能帶過去。',
-        '在 iPad 的 Safari 打開這個網頁，點「分享」按鈕。',
-        '選「加入主畫面」。如果有「以網頁 App 開啟」的選項，請保持開啟。',
-        '以後都從主畫面的 InkNote 圖示打開。',
-        hasNotebooks && '在那裡用「匯入筆記檔或 Goodnotes」把剛才的檔案加進來。',
-      ]
-      body.append(
-        h('h3', { text: '加到主畫面' }),
-        h('ol', {}, ...steps.filter(Boolean).map((text) => h('li', { text }))),
-      )
-    }
+    if (!status.standalone) body.append(h('h3', { text: '加到主畫面' }), installSteps(hasNotebooks))
   }
   body.append(
     h('p', { class: 'quiet', text: '受保護不等於備份。裝置遺失，或刪除主畫面的 InkNote，筆記都會一起消失，請定期匯出。' }),

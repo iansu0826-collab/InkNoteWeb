@@ -3,7 +3,8 @@
 // 格式沒有公開說明，依公開的研究自己寫，不可複製 GPL 的 goodparse。檔案是 ZIP：index.events.pb 是頁面的順序、紙張與刪除，
 // index.notes.pb 是每一頁的檔名，index.attachments.pb 是底圖 PDF。每一頁是成對的「開頭、內容」。
 import { A4, isPaper, samePaper } from '../core/paper.js';
-import { encodeInputs } from '../format/strokeInput.js';
+import { FULL_CROP } from '../edit/objects.js';
+import { decodeInputs, encodeInputs } from '../format/strokeInput.js';
 import { openZip } from '../format/zip.js';
 import { shapeInputs } from '../recognize/shapeInputs.js';
 import { message, readTpl, records, unpack } from './wire.js';
@@ -20,8 +21,10 @@ const UNIFORM_SHORT = 'vuA(v)A(S(uu))A(S(uuuu))';
 const PRESSED = 'vA(v)A(u)A(u)A(v)A(v)A(u)A(u)A(u)A(u)A(v)';
 const PRESSED_2 = 'vuA(v)A(u)A(u)A(v)A(v)A(u)A(u)A(u)A(u)A(v)';
 const PENCIL = 'vuA(v)A(S(uuuuu))A(S(uuuuuuuuuuu))A(S(uu))A(v)A(S(uu))A(S(uuuu))A(u)';
-const LOST = { 1: '圖片', 8: '文字', 9: '填色', 11: '數學', 12: '文字', 13: '文字', 20: '便利貼', 21: '文字方塊或形狀', 22: '連接線' };
-export const PENCIL_NOTE = 'pencil', WIDTH_NOTE = 'width';
+const LOST = { 8: '文字', 9: '填色', 11: '數學', 12: '文字', 13: '文字', 20: '便利貼', 21: '文字方塊或形狀', 22: '連接線' };
+export const PENCIL_NOTE = 'pencil', WIDTH_NOTE = 'width', ORDER_NOTE = 'order';
+/** 看過的圖片欄位。其他的可能是旋轉或裁切。 */
+const IMAGE_FIELDS = new Set([1, 2, 3, 4, 5, 6, 15, 18]);
 /** 看過或公開說明提過的筆跡欄位。其他欄位可能改變外觀，不可忽略。 */
 const KNOWN_FIELDS = new Set([1, 2, 3, 4, 5, 6, 7, 9, 14, 15, 20, 21]);
 
@@ -102,22 +105,27 @@ function flatten(segments) {
   return parts;
 }
 
-/** 依指令取出每一段，並確認數量剛好。 */
-function segmentsOf(commands, moves, quads) {
+/**
+ * 依指令取出每一段，並確認數量剛好。0 與 1 是粗細固定的起點與曲線，2 與 3 是粗細有變化的，局部擦除後同一筆可能兩種都有。
+ * shapes 是「指令 → [用掉幾個數字, 讀法]」。
+ */
+function segmentsOf(commands, starts, quads, shapes) {
   let m = 0, q = 0;
-  const [move, quad] = commands[0] === 2 ? [2, 3] : [0, 1];
   const all = commands.map((c) => {
-    check(c === move || c === quad, `不認得的筆跡指令 ${c}`);
-    return c === move ? { end: moves[m++] } : quads[q++];
+    check(Object.hasOwn(shapes, c), `不認得的筆跡指令 ${c}`);
+    const [size, read] = shapes[c];
+    const values = c % 2 ? quads.slice(q, q += size) : starts.slice(m, m += size);
+    check(values.length === size, '筆跡的點數不符');
+    return read(values);
   });
-  check(m === moves.length && q === quads.length && all.every(Boolean), '筆跡的點數不符');
+  check(m === starts.length && q === quads.length, '筆跡的點數不符');
   return all;
 }
 
-const groups = (values, size) => {
-  check(values.length % size === 0, '筆跡的點數不符');
-  return Array.from({ length: values.length / size }, (_, i) => values.slice(i * size, (i + 1) * size));
-};
+const fixedShapes = (w) => ({
+  0: [2, ([x, y]) => ({ end: { x, y, w } })],
+  1: [4, ([cx, cy, x, y]) => ({ control: { x: cx, y: cy, w }, end: { x, y, w } })],
+});
 
 /** 圓角以外的形狀。 */
 function shapeLine(shape) {
@@ -176,9 +184,13 @@ function strokesOf(body, lost, notes) {
   }
   if (isUniform || format === PENCIL) {
     const [, width, commands, starts, quads] = values;
-    const end = (s, at) => ({ x: s[at], y: s[at + 1], w: width / 2 });
-    const parts = flatten(segmentsOf(commands, starts.map((s) => end(s, 0)),
-      quads.map((s) => (isUniform ? { control: end(s, 0), end: end(s, 2) } : { control: end(s, 1), end: end(s, 6) }))));
+    const shapes = fixedShapes(width / 2);
+    if (format === PENCIL) {
+      const [start, curve] = [shapes[0][1], shapes[1][1]];
+      shapes[0] = [5, start];
+      shapes[1] = [11, (s) => curve([s[1], s[2], s[6], s[7]])];
+    }
+    const parts = flatten(segmentsOf(commands, starts.flat(), quads.flat(), shapes));
     if (format === PENCIL) add(notes, PENCIL_NOTE);
     return parts.map((part) => stroke(isHighlighter ? 'highlighter-opacity' : 'gel-pen-shape', encodeInputs(shapeInputs(part.map(place))), width, null, isHighlighter ? alpha : 1));
   }
@@ -187,8 +199,11 @@ function strokesOf(body, lost, notes) {
   const [commands, starts, quads] = format === PRESSED ? values.slice(1) : values.slice(2);
   const at = format === PRESSED ? [0, 1, 2, 3, 4, 5] : [0, 1, 4, 2, 3, 5];
   const pick = (s, k) => ({ x: s[at[k]], y: s[at[k + 1]], w: s[at[k + 2]] });
-  const parts = flatten(segmentsOf(commands, groups(starts, 3).map(([x, y, w]) => ({ x, y, w })),
-    groups(quads, 6).map((s) => ({ control: pick(s, 0), end: pick(s, 3) }))));
+  const parts = flatten(segmentsOf(commands, starts, quads, {
+    ...(format === PRESSED_2 && fixedShapes(values[1] / 2)),
+    2: [3, ([x, y, w]) => ({ end: { x, y, w } })],
+    3: [6, (s) => ({ control: pick(s, 0), end: pick(s, 3) })],
+  }));
   return parts.map((whole) => {
     // 筆刷引擎不接受重複的點。
     const part = whole.filter((p, i) => i === 0 || f(place(p).x) !== f(place(whole[i - 1]).x) || f(place(p).y) !== f(place(whole[i - 1]).y));
@@ -210,7 +225,27 @@ function strokesOf(body, lost, notes) {
   });
 }
 
-const zOf = (body) => { const m = body.sub(7)?.sub(1); return [1, 2, 3].map((n) => Number(m?.get(n) ?? 0)); };
+/** 前後順序。負數存成 64 位元的補數。 */
+const zOf = (m) => [1, 2, 3].map((n) => Number(BigInt.asIntN(64, BigInt(m?.get(n) ?? 0))));
+const byZ = (a, b) => a.z[0] - b.z[0] || a.z[1] - b.z[1] || a.z[2] - b.z[2];
+
+/** 圖片的位置，頁面單位。旋轉、裁切或不認得時為 null。 */
+function imagePlace(body) {
+  const corner = body.sub(2), middle = body.sub(3);
+  if ([...body.fields.keys()].some((n) => !IMAGE_FIELDS.has(n)) || [corner, middle].some((m) => !m || [...m.fields.keys()].some((n) => n > 2))) return null;
+  const [from, size, center, size2] = [corner.sub(1), corner.sub(2), middle.sub(1), middle.sub(2)].map(point);
+  const isClose = (a, b) => Math.abs(a - b) < 0.5;
+  if (!(size.x > 0 && size.y > 0 && isClose(size.x, size2.x) && isClose(size.y, size2.y)
+    && isClose(from.x + size.x / 2, center.x) && isClose(from.y + size.y / 2, center.y))) return null;
+  const place = { x: center.x * SCALE, y: center.y * SCALE, width: size.x * SCALE, height: size.y * SCALE };
+  return Object.values(place).every((v) => Math.abs(v) <= MAX_POSITION) ? place : null;
+}
+
+/** 原本在圖片下面、而且碰到圖片的筆跡有幾筆。InkNote 的圖片一律在筆跡下面，這些會變成看得到。 */
+const strokesUnder = (image, items) => items.filter((it) => byZ(it, image) < 0).flatMap((it) => it.strokes).filter(({ inputs }) => {
+  const { x, y } = decodeInputs(inputs), { object } = image;
+  return x.some((_, i) => Math.abs(x[i] - object.x) <= object.width / 2 && Math.abs(y[i] - object.y) <= object.height / 2);
+}).length;
 
 const isPdf = (bytes) => bytes.length > 4 && [0x25, 0x50, 0x44, 0x46].every((it, i) => bytes[i] === it);
 const add = (counts, what, count = 1) => { counts[what] = (counts[what] ?? 0) + count; };
@@ -226,17 +261,18 @@ export class GoodnotesError extends Error {
  * 有任何會讓筆跡缺漏或錯位的內容時丟出 GoodnotesError。讀不到檔案本身時原樣丟出，與 readArchive 相同。
  *
  * @param countPages 回傳一份 PDF 有幾頁，讀不出來時丟出錯誤。
+ * @param prepareImage 把圖片檔的內容轉成要存的樣子 { mimeType, width, height, bytes }，讀不出來時丟出錯誤。
  */
-export async function convertGoodnotes(blob, { name, now = Date.now(), countPages }) {
+export async function convertGoodnotes(blob, { name, now = Date.now(), countPages, prepareImage }) {
   try {
-    return await convert(blob, { name, now, countPages });
+    return await convert(blob, { name, now, countPages, prepareImage });
   } catch (e) {
     if (e.name === 'NotReadableError' || e.name === 'NotFoundError') throw e;
     throw new GoodnotesError(e.message, { cause: e });
   }
 }
 
-async function convert(blob, { name: title, now, countPages }) {
+async function convert(blob, { name: title, now, countPages, prepareImage }) {
   const zip = await openZip(blob);
   const read = async (name, isRequired = true) => {
     const i = zip.names.indexOf(name);
@@ -266,6 +302,21 @@ async function convert(blob, { name: title, now, countPages }) {
     pdfOf.set(attachment, index);
     return index;
   };
+  const images = [], imageOf = new Map(); // 附件 → images 的順序，不能使用時為 null
+  const imageFor = async (attachment) => {
+    if (imageOf.has(attachment)) return imageOf.get(attachment);
+    const file = files.get(attachment), bytes = file ? await read(file) : null;
+    let index = null;
+    if (bytes) {
+      try {
+        index = images.push({ ...await prepareImage(bytes), createdAt: now }) - 1;
+      } catch (error) {
+        console.error('圖片讀不出來', error);
+      }
+    }
+    imageOf.set(attachment, index);
+    return index;
+  };
   for (const [uuid, info] of live) {
     const name = noteNames.get(nextUuid(uuid)) ?? noteNames.get(uuid);
     check(name, '找不到頁面的內容');
@@ -274,7 +325,7 @@ async function convert(blob, { name: title, now, countPages }) {
     check(paper?.width > 0 && paper.height > 0, '找不到頁面的紙張');
     const size = { width: Math.round(paper.width * SCALE), height: Math.round(paper.height * SCALE) };
     check(isPaper(size), `不支援的頁面大小 ${size.width}×${size.height}`);
-    const items = [];
+    const items = [], pictures = [];
     const all = records(await read(name));
     check(all.length % 2 === 0, '頁面的內容不成對');
     for (let i = 0; i < all.length; i += 2) {
@@ -283,22 +334,35 @@ async function convert(blob, { name: title, now, countPages }) {
       const body = all[i + 1].sub(kinds[0]);
       check(head.text(1) === body.text(1) || kinds[0] >= 12, '頁面的內容不成對');
       if (head.get(3)) continue; // 已刪除，但仍留在檔案裡
+      if (kinds[0] === 1) {
+        const place = imagePlace(body), image = place && await imageFor(body.text(4));
+        if (image === null) { add(lost, place ? '讀不出來的圖片' : '旋轉或裁切過的圖片'); continue; }
+        const { width, height } = images[image];
+        // 比例和檔案不同，代表只顯示一部分。
+        if (Math.abs((place.width / place.height) / (width / height) - 1) > 0.02) { add(lost, '旋轉或裁切過的圖片'); continue; }
+        pictures.push({ z: zOf(body.sub(5)?.sub(1)), object: { kind: 'image', image, ...place, radians: 0, crop: FULL_CROP, createdAt: now } });
+        continue;
+      }
       if (kinds[0] !== 7) { add(lost, LOST[kinds[0]] ?? `不認得的內容（${kinds[0]}）`); continue; }
-      items.push({ z: zOf(body), strokes: strokesOf(body, lost, notes) });
+      items.push({ z: zOf(body.sub(7)?.sub(1)), strokes: strokesOf(body, lost, notes) });
     }
-    items.sort((a, b) => a.z[0] - b.z[0] || a.z[1] - b.z[1] || a.z[2] - b.z[2]);
+    items.sort(byZ);
+    pictures.sort(byZ);
+    const covered = pictures.reduce((sum, it) => sum + strokesUnder(it, items), 0);
+    if (covered) add(notes, ORDER_NOTE, covered);
     const pdf = paper.attachment ? await pdfFor(paper.attachment) : null, hasPage = pdf !== null && paper.pdfPage >= 0 && paper.pdfPage < pdfs[pdf].pageCount;
     if (paper.attachment && !hasPage) add(lost, '頁面底圖');
     result.push({
       style: 'blank', createdAt: now, ...(samePaper(size, A4) ? {} : { paper: size }), ...(hasPage && { pdf: { pdf, pdfPage: paper.pdfPage } }),
       strokes: items.flatMap((it) => it.strokes).map((it) => ({ ...it, createdAt: now })), unsupported: [],
+      ...(pictures.length > 0 && { objects: pictures.map(({ object }, order) => ({ ...object, order })) }),
     });
   }
   // 事件沒有提到、也不是已刪除的頁面，不可默默略過。
   const gone = new Set([...pages].filter(([, p]) => p.gone.value).map(([id]) => noteNames.get(nextUuid(id)) ?? noteNames.get(id)));
   check([...noteNames.values()].every((it) => used.has(it) || gone.has(it)), '有頁面不在目錄裡');
   return {
-    parsed: { formatVersion: 1, uid: crypto.randomUUID(), name: title, revision: 1, createdAt: now, modifiedAt: now, pages: result, unsupported: [], ...(pdfs.length > 0 && { pdfs }) },
+    parsed: { formatVersion: 1, uid: crypto.randomUUID(), name: title, revision: 1, createdAt: now, modifiedAt: now, pages: result, unsupported: [], ...(pdfs.length > 0 && { pdfs }), ...(images.length > 0 && { images }) },
     lost, notes,
   };
 }

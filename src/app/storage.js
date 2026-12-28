@@ -12,6 +12,9 @@ const attempt = async (action) => {
 /** 是否從主畫面打開。 */
 export const isStandalone = () => navigator.standalone === true || globalThis.matchMedia?.('(display-mode: standalone)').matches === true;
 
+/** iPad 與 iPhone。iPad 的 Safari 自稱是 Mac，但只有它能觸控。 */
+export const isAppleTouch = () => /iPad|iPhone|iPod/.test(navigator.platform) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
 /** 查不到的項目為 null。standalone 代表從主畫面打開。 */
 export async function storageStatus() {
   const [persisted, estimate] = await Promise.all([
@@ -37,12 +40,11 @@ export function needsExport(notebook, now) {
 }
 
 /**
- * 把檔案交給使用者。回傳 'shared'、'downloaded'，使用者取消時為 null。
+ * 把一個或好幾個檔案 { blob, name } 交給使用者。回傳 'shared'、'downloaded'，使用者取消時為 null。
  * 下載無法得知是否真的存好，只知道已交給瀏覽器。可以分享卻被系統拒絕時丟出原因，讓使用者再按一次。
  */
-export async function saveFile(blob, filename) {
-  const file = new File([blob], filename, { type: blob.type || 'application/octet-stream' });
-  const data = { files: [file] };
+export async function saveFiles(items) {
+  const files = items.map(({ blob, name }) => new File([blob], name, { type: blob.type || 'application/octet-stream' })), data = { files };
   if (navigator.canShare?.(data)) {
     try {
       await navigator.share(data);
@@ -52,12 +54,16 @@ export async function saveFile(blob, filename) {
       throw error;
     }
   }
+  files.forEach(download);
+  return 'downloaded';
+}
+
+function download(file) {
   const link = document.createElement('a');
   link.href = URL.createObjectURL(file);
-  link.download = filename;
+  link.download = file.name;
   document.body.append(link);
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
-  return 'downloaded';
 }

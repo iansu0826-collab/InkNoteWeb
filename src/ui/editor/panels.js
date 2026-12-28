@@ -298,10 +298,15 @@ export function toolbarSettings(prefs, onChange) {
     set(count)
     return h('div', { class: 'count-row', role: 'group', 'aria-label': label }, h('span', { text: label }), less, shown, more)
   }
+  const scribble = h('input', { type: 'checkbox' })
+  scribble.checked = prefs.scribble
+  scribble.addEventListener('change', () => onChange({ scribble: scribble.checked }))
   return h('div', { class: 'text-dialog' },
     row('常用色', 'colorCount', COLOR_COUNT_RANGE), row('螢光筆常用色', 'highlighterColorCount', COLOR_COUNT_RANGE),
     row('常用粗細', 'widthCount', WIDTH_COUNT_RANGE),
-    h('p', { text: '減少時只會隱藏，加回來仍是原本的設定。放不下時，工具列可以左右滑動。' }))
+    h('p', { text: '減少時只會隱藏，加回來仍是原本的設定。放不下時，工具列可以左右滑動。' }),
+    h('label', { class: 'choice' }, scribble, h('span', { text: '來回塗掉筆跡：用筆在字上來回畫幾次，提筆後就刪除' })),
+    h('p', { class: 'dialog-note', text: '塗錯時按一次「復原」，原本的字和剛畫的線都會回來。' }))
 }
 
 /** 調整螢光筆。顏色包含不透明度，換顏色時不透明度不變。 */

@@ -116,7 +116,7 @@ export class PalmGuard {
 }
 
 const EDITING_KEYS = { c: 'copy', x: 'cut', v: 'paste' }
-const TOOL_KEYS = { p: 'pen', h: 'highlighter', e: 'eraser', l: 'lasso', 1: 'pen-0', 2: 'pen-1', 3: 'pen-2' }
+const TOOL_KEYS = { t: 'text', p: 'pen', h: 'highlighter', e: 'eraser', l: 'lasso', 1: 'pen-0', 2: 'pen-1', 3: 'pen-2' }
 
 /** 鍵盤快捷鍵代表的動作，沒有時為 null。event 是 KeyboardEvent。 */
 export function shortcutOf({ key, metaKey, ctrlKey, shiftKey, altKey, isComposing }) {
@@ -140,13 +140,9 @@ export function deleteMessage(pageCount, strokeCount, imageCount = 0) {
   return `${content}刪除後可以按「復原」放回來，但離開這本筆記後就無法救回。`
 }
 
-/** 檔名不可含系統保留的字元。 */
 /** 試寫的人複製後傳回來的文字。只有數字，沒有筆記內容。 */
 export function inputReport(stats, environment) {
   const lines = stats.map((s, i) =>
     `${i + 1}. ${s.hadTouch ? '手靠著' : '懸空'}　${s.pointsPerSecond} 點/秒　${s.points} 點　${s.millis} 毫秒　密集 ${s.coalescedPerEvent}　預測 ${s.predictedPerEvent}　修正時間 ${s.fixedTimes} 次　重複 ${s.repeated} 點`)
   return [`InkNote 書寫診斷`, environment, ...(lines.length ? lines : ['還沒有寫過字'])].join('\n')
 }
-
-export const fileName = (name, extension) =>
-  `${name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim() || '筆記'}.${extension}`

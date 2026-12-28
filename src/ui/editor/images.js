@@ -9,10 +9,10 @@ const REACH = 24
 /** 照片轉成 JPEG 的品質。 */
 const QUALITY = 0.92
 
-/** 選一個檔案，取消時一直不會有結果。要在按下按鈕後立刻呼叫。 */
-export function pickFile(host, accept) {
+/** 選一個檔案，取消時一直不會有結果。要在按下按鈕後立刻呼叫。camera 是直接打開相機，電腦上仍是選檔案。 */
+export function pickFile(host, accept, { camera = false } = {}) {
   return new Promise((resolve) => {
-    const input = h('input', { type: 'file', accept, class: 'image-picker', tabindex: -1, 'aria-hidden': 'true' })
+    const input = h('input', { type: 'file', accept, capture: camera && 'environment', class: 'image-picker', tabindex: -1, 'aria-hidden': 'true' })
     input.addEventListener('change', () => { input.remove(); resolve(input.files[0]) }, { once: true })
     input.addEventListener('cancel', () => input.remove(), { once: true })
     // Safari 要在頁面上才會打開。

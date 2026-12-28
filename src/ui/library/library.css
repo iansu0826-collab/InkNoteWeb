@@ -340,6 +340,13 @@ button.crumb { color: var(--primary); }
 .storage-info > * + * { margin-top: 0; }
 .storage-info h3 { font-size: 1rem; }
 .storage-info ol { display: grid; gap: 6px; padding-inline-start: 1.6em; }
+.install-steps li { display: flex; gap: 12px; }
+.storage-info ol.install-steps { gap: 12px; padding: 0; list-style: none; counter-reset: step; }
+.install-steps .icon { flex: none; box-sizing: content-box; padding: 8px; border-radius: 10px; background: var(--surface-highest); color: var(--primary); }
+.install-steps span { flex: 1; align-self: center; }
+.install-steps li { counter-increment: step; }
+.install-steps span::before { content: counter(step) ". "; font-weight: 600; }
+.notice-card strong { display: block; }
 .storage-info .quiet, .storage-row p { font-size: 0.875rem; color: var(--on-surface-variant); }
 .storage-row { display: flex; gap: 12px; }
 .storage-row.is-ok .icon { color: var(--primary); }

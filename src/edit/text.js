@@ -6,13 +6,14 @@
 
 export const MAX_TEXT_LENGTH = 10_000;
 export const DEFAULT_FORMAT = Object.freeze([1400, 0, -16777216]); // 14 pt、黑色
-const MIN_SIZE = 600, MAX_SIZE = 14_400;
+/** 6 到 144 pt。 */
+export const MIN_SIZE = 600, MAX_SIZE = 14_400;
 export const BOLD = 1, ITALIC = 2;
 /** 0.01 pt 換成頁面單位。 */
 export const TEXT_SCALE = 254 / 7200;
 /** 三星平板的字型每一行多高，才會落在原本的位置：中日韓文字與其他文字。 */
-const TALL = { ascent: 1.16, descent: 0.288 }, SHORT = { ascent: 0.9277, descent: 0.2441 };
-const IS_TALL = /[\u2e80-\uffef]|[\ud840-\ud8bf]/;
+export const TALL = { ascent: 1.16, descent: 0.288 }, SHORT = { ascent: 0.9277, descent: 0.2441 };
+export const IS_TALL = /[\u2e80-\uffef]|[\ud840-\ud8bf]/;
 /** 一次放在同一行的最小單位：換行、一個中日韓的字連同後面的標點、其他的字連同後面的空白。 */
 const UNITS = /\n|[（《「『【〔〈［｛]*(?:[\ud800-\udbff][\udc00-\udfff]|[\u2e80-\uffef])[，。、；：！？）》」』】〕〉］｝…]*|[^\n\u2e80-\uffef\ud800-\udfff\s]+[^\S\n]*|[^\S\n]+|[^\n]/g;
 

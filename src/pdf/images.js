@@ -65,8 +65,10 @@ export async function writeText(object, file) {
   });
 }
 
-/** 300 dpi 的 A3 會超過 iPad 一張畫布的上限，所以更大的會低於 300 dpi。 */
+/** iPad 一張畫布的上限。更大的分段畫，合成同一張 JPEG。 */
 const MAX_PART_PIXELS = 16_000_000;
+/** JPEG 每一邊的上限。 */
+const MAX_JPEG_SIDE = 65_535;
 const PART_QUALITY = 0.9;
 
 /**
@@ -77,6 +79,14 @@ export async function writePdfPart(source, fileOf, file, shown) {
   const { pdfPageSize, renderPdf } = await import('./read.js');
   const points = await pdfPageSize(source, fileOf), part = shown(points);
   if (!part) return { id: null, points };
+  const { area } = part, scale = Math.min(part.scale, MAX_JPEG_SIDE / points.width, MAX_JPEG_SIDE / points.height);
+  const wide = Math.round((area.right - area.left) * points.width * scale), high = Math.round((area.bottom - area.top) * points.height * scale);
+  if (wide * high > MAX_PART_PIXELS) {
+    const bytes = await writeInBands(wide, high, (from, to) => renderPdf(source, fileOf, {
+      area: { ...area, top: area.top + ((area.bottom - area.top) * from) / high, bottom: area.top + ((area.bottom - area.top) * to) / high }, scale, maxPixels: MAX_PART_PIXELS,
+    }));
+    return { id: await writeImage({ bytes, width: wide, height: high, mimeType: 'image/jpeg' }, file), points, area };
+  }
   const canvas = await renderPdf(source, fileOf, { ...part, maxPixels: MAX_PART_PIXELS });
   try {
     const { width, height } = canvas, blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', PART_QUALITY));
@@ -84,6 +94,27 @@ export async function writePdfPart(source, fileOf, file, shown) {
     return { id: await writeImage({ bytes: new Uint8Array(await blob.arrayBuffer()), width, height, mimeType: 'image/jpeg' }, file), points, area: part.area };
   } finally {
     canvas.close();
+  }
+}
+
+/** render(from, to) 回傳第 from 到 to 列的畫布，大小可能差一個像素。 */
+async function writeInBands(width, height, render) {
+  const { JpegRowEncoder } = await import('../format/jpeg.js');
+  const encoder = new JpegRowEncoder(width, height, { quality: PART_QUALITY * 100, dpi: 300 }), rows = Math.max(8, Math.floor(MAX_PART_PIXELS / 2 / width));
+  const canvas = document.createElement('canvas');
+  canvas.width = width; canvas.height = rows;
+  const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+  try {
+    for (let top = 0; top < height; top += rows) {
+      const count = Math.min(rows, height - top), part = await render(top, top + count);
+      ctx.drawImage(part, 0, 0, width, count);
+      part.close();
+      encoder.write(ctx.getImageData(0, 0, width, count).data, count);
+      await new Promise((resolve) => setTimeout(resolve));
+    }
+    return new Uint8Array(await encoder.finish().arrayBuffer());
+  } finally {
+    canvas.width = canvas.height = 0;
   }
 }
 

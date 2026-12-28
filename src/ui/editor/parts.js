@@ -1,25 +1,26 @@
 /** 插入電路符號的對話框。 */
-import { PART_CATEGORIES, hasInputChoice, partLines } from '../../recognize/parts.js'
+import { PlacedPart } from '../../edit/placed-part.js'
+import { PART_CATEGORIES, hasInputChoice } from '../../recognize/parts.js'
 import { symbolLabel } from '../../recognize/symbols.js'
 import { openDialog } from '../dialog.js'
 import { h } from '../library/dom.js'
 import { linesThumbnail } from './icons.js'
 
-/** 回傳線條（以原點為中心，頁面單位），取消時為 null。 */
+/** 回傳選了哪一種（見 edit/placed-part.js 的 part），取消時為 null。 */
 export async function askPart() {
   let quarterTurns = 0
   let isMirrored = false
   const inputs = h('select', { 'aria-label': '邏輯閘的輸入數' }, ...[2, 3, 4, 5].map((n) => h('option', { value: String(n), text: `${n} 個輸入` })))
-  const linesOf = (symbol) => partLines(symbol, { inputs: Number(inputs.value), quarterTurns, isMirrored })
+  const partOf = (symbol) => ({ symbol, inputs: Number(inputs.value), quarterTurns, isMirrored })
   const chosen = new AbortController()
-  let lines = null
+  let part = null
   const list = h('div', { class: 'part-list' })
   function show() {
     list.replaceChildren(...PART_CATEGORIES.flatMap(([label, symbols]) => [
       h('h3', { class: 'panel-heading', text: label }),
       h('div', { class: 'part-grid' }, ...symbols.map((symbol) => h('button', {
-        type: 'button', class: 'suggestion', on: { click: () => { lines = linesOf(symbol); chosen.abort() } },
-      }, linesThumbnail(linesOf(symbol), 64, 48), h('span', { text: symbolLabel(symbol, hasInputChoice(symbol) ? Number(inputs.value) : undefined) })))),
+        type: 'button', class: 'suggestion', on: { click: () => { part = partOf(symbol); chosen.abort() } },
+      }, linesThumbnail(PlacedPart.standard(partOf(symbol), { x: 0, y: 0 }).lines, 64, 48), h('span', { text: symbolLabel(symbol, hasInputChoice(symbol) ? Number(inputs.value) : undefined) })))),
     ]))
   }
   inputs.addEventListener('change', show)
@@ -38,5 +39,5 @@ export async function askPart() {
     actions: [{ label: '取消' }],
     signal: chosen.signal,
   })
-  return lines
+  return part
 }

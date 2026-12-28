@@ -4,6 +4,7 @@ import { paperOf, paperRect, pdfAreaOf, samePaper } from '../core/paper.js';
 import { DEFAULT_STYLE, HIGHLIGHTER_PEN, isHighlighter, penFor } from '../core/pens.js';
 import { PageEraser, prepareErasing } from '../edit/eraser.js';
 import { inDrawingOrder, objectAt, objectBounds, objectScaleLimits } from '../edit/objects.js';
+import { sizeGripOf } from '../edit/placed-part.js';
 import {
   DRAG_SLOP_MM, MIN_LASSO_MM, LASSO_SPACING_MM, compose, degreesOf, dragSelection, handleAt, lassoSelect, scaleLimits, selectionAngle,
   selectionFrame, strokesBounds,
@@ -53,6 +54,12 @@ const NOWHERE = { left: 0, top: 0, right: 0, bottom: 0 };
 const MAX_STATS = 20;
 /** 重複的點只往回找這麼多點，至少要涵蓋一次重送的整批。 */
 const REPEAT_WINDOW = 64;
+/** 文字工具點一下時，筆最多移動幾毫米。 */
+const MAX_TEXT_TAP_MM = 2;
+/** 打字的那一行離畫布上緣（留給設定列）與下緣至少多遠，CSS 像素。 */
+const TYPING_TOP = 72, TYPING_BOTTOM = 24;
+/** 結束調整元件的那一下在這個時間與距離內時只是點一下，不留下墨點。 */
+const MAX_TAP_MILLIS = 400, MAX_TAP_TRAVEL_MM = 0.8;
 
 /** 螢幕上 1 毫米等於幾個 CSS 像素。iPad 是每英寸 132，iPad mini 是 163。 */
 const defaultPixelsPerMm = () => (Math.min(screen.width, screen.height) === 744 ? 163 : 132) / 25.4;
@@ -129,6 +136,10 @@ export class PageView {
 
   #selection = null; // { pageId, ids:Set, objectId, bounds }
   #images;
+  /** 正在打字的 { pageId, corner, objectId }，原本的文字框先隱藏。 */
+  #typing = null;
+  /** 調整中的電路元件，見 app/part-adjuster.js 的 shown。 */
+  #part = null;
   #preview = null; // { pageId, similarity, canvas, … }
   /** 拖動已經結束，但新的位置還沒畫好，暫時留著。 */
   #leaving = null;
@@ -258,6 +269,52 @@ export class PageView {
     this.#schedule();
   }
 
+  setPart(part) {
+    const old = this.#part;
+    this.#part = part;
+    if ((old?.moving ?? null) !== (part?.moving ?? null)) {
+      const entry = this.#find((part ?? old).pageId);
+      if (entry) this.#hide(entry, part?.moving ? new Set(part.moving) : null);
+      this.#refreshVisible();
+    }
+    this.#schedule();
+  }
+
+  /** 開始或結束打字，回傳左上角的位置，見 #typingAt。 */
+  setTyping(typing) {
+    const old = this.#typing;
+    this.#typing = typing && { pageId: typing.pageId, corner: typing.corner };
+    if (!typing) this.#view.covered = 0;
+    for (const [it, objectId] of [[old, null], [typing, typing?.objectId ?? null]]) {
+      const entry = it && this.#find(it.pageId);
+      if (entry && entry.hiddenObject !== objectId) this.#hide(entry, null, objectId);
+    }
+    this.#refreshVisible();
+    this.#schedule();
+    return this.#typingAt();
+  }
+
+  /** 相對於 host 的 { left, top, scale }，CSS 像素；scale 是 1 個頁面單位的大小。沒有在打字時為 null。 */
+  #typingAt() {
+    const index = this.#typing ? this.#entries.findIndex((e) => e.id === this.#typing.pageId) : -1;
+    if (index < 0 || this.#view.isEmpty) return null;
+    const transform = this.#view.shownTransform.ofPage(index), { x, y } = transform.toScreen(this.#typing.corner);
+    return { left: x / this.#ratio + this.#offset.left, top: y / this.#ratio + this.#offset.top, scale: transform.scale / this.#ratio };
+  }
+
+  /** 捲到看得見這一頁的 top 到 bottom。covered 是下方被螢幕鍵盤蓋住多少 CSS 像素。 */
+  reveal(pageId, { top, bottom }, covered) {
+    const index = this.#entries.findIndex((e) => e.id === pageId);
+    if (index < 0 || this.#view.isEmpty) return;
+    this.#stopMotion();
+    this.#view.covered = covered * this.#ratio;
+    const transform = this.#view.transform.ofPage(index), y = (value) => transform.toScreen({ x: 0, y: value }).y;
+    const lowest = this.#view.viewport.height - (covered + TYPING_BOTTOM) * this.#ratio, highest = TYPING_TOP * this.#ratio;
+    const by = y(top) < highest ? highest - y(top) : Math.min(0, Math.max(lowest - y(bottom), highest - y(top)));
+    if (by) this.#view.moveBy(0, by);
+    this.#schedule();
+  }
+
   /** 由外部取消時，途中的拖動也到此為止。 */
   setPreview(preview) {
     if (!preview) this.#abandonDrag();
@@ -284,14 +341,16 @@ export class PageView {
   get zoom() { return this.#view.zoom; }
   get currentPageId() { return this.#entries[this.#view.currentPage]?.id ?? null; }
 
-  /** 這一頁看得見的部分的中央，頁面座標。完全看不見時為 null。 */
-  visibleCenter(pageId) {
+  /** 這一頁看得見的範圍，頁面座標。完全看不見時為 null。 */
+  visibleArea(pageId) {
     const index = this.#entries.findIndex((e) => e.id === pageId);
     if (index < 0 || this.#view.isEmpty) return null;
     const transform = this.#view.transform.ofPage(index), { width, height } = this.#view.viewport;
-    const seen = intersect(transform.rectToScreen(paperRect(paperOf(this.#entries[index].page))), { left: 0, top: 0, right: width, bottom: height });
-    return seen && transform.toPage(centerOf(seen));
+    const from = transform.toPage({ x: 0, y: 0 }), to = transform.toPage({ x: width, y: height });
+    return intersect(paperRect(paperOf(this.#entries[index].page)), { left: from.x, top: from.y, right: to.x, bottom: to.y });
   }
+
+  visibleCenter(pageId) { const area = this.visibleArea(pageId); return area && centerOf(area); }
 
   /** 視窗座標換成 { pageId, point, scale }，不在頁面上時為 null。scale 是一個頁面單位等於幾個實體像素。 */
   pointAt(clientX, clientY) {
@@ -318,6 +377,7 @@ export class PageView {
     if (pen?.kind === 'write') this.#commitStroke();
     else if (pen?.kind === 'erase') this.#eraser.end();
     else if (pen?.kind === 'lasso') this.#live.clear();
+    else if (pen?.kind === 'part') this.#call('onPart', 'up');
     if (this.#drag) this.#endDrag();
     if (this.#pen === pen) this.#pen = null;
     this.#view.isLocked = false;
@@ -436,7 +496,8 @@ export class PageView {
     const isFinger = this.#isFinger(e);
     if (!isFinger && !this.#isPen(e)) return;
     // 觸碰的預設動作已經擋掉，所以要自己結束名稱等欄位的輸入。
-    if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) document.activeElement.blur();
+    // 文字工具例外：用手指捲動時仍在打字。
+    if (this.#tool !== 'text' && document.activeElement instanceof HTMLElement && document.activeElement !== document.body) document.activeElement.blur();
     try { this.#root.setPointerCapture(e.pointerId); } catch { /* 模擬的輸入不能鎖定 */ }
     this.#locate();
     const p = this.#at(e);
@@ -507,6 +568,21 @@ export class PageView {
     const id = e.pointerId;
     // 不能書寫的地方也要記住，這一筆之後的移動才不會被當成懸停。
     this.#pen = { kind: 'none', id };
+    let isEnding = false;
+    if (this.#part && !canErase('pen', e.buttons, false)) {
+      const transform = this.#view.transform.ofPage(this.#entries.findIndex((it) => it.id === this.#part.pageId));
+      if (this.#call('onPart', 'down', transform.toPage(p), this.#view.mmToScreen(1) / transform.scale)) {
+        this.#pen = { kind: 'part', id, transform };
+        this.#view.isLocked = true;
+        return;
+      }
+      isEnding = true;
+    }
+    if (this.#tool === 'text' && !canErase('pen', e.buttons, false)) {
+      // 點別處來結束元件的調整時，不可同時開始打字。
+      if (!isEnding) this.#pen = { kind: 'text', id, start: p };
+      return;
+    }
     // 用滑鼠檢查時也當成筆。
     if (canErase('pen', e.buttons, this.#tool.startsWith('eraser'))) {
       this.#pen = { kind: 'erase', id };
@@ -516,7 +592,7 @@ export class PageView {
       this.#fillVisible(this.#timeLimit());
       this.#schedule();
     } else if (this.#tool === 'lasso') this.#startSelecting(id, p);
-    else this.#startWriting(e, p);
+    else this.#startWriting(e, p, isEnding ? { at: performance.now(), start: p, travel: 0 } : null);
   }
 
   #penMove(e) {
@@ -525,6 +601,7 @@ export class PageView {
     // Safari 的密集輸入點編號有誤，所以只看外層事件的編號。
     const list = e.getCoalescedEvents?.() ?? [];
     const all = list.length ? list : [e], events = this.#withoutRepeats(pen, all);
+    if (pen.tap) for (const event of all) this.#trackTap(pen.tap, event);
     if (pen.kind === 'write') {
       const predicted = e.getPredictedEvents?.() ?? [];
       pen.stats.events++;
@@ -539,6 +616,8 @@ export class PageView {
       const p = this.#at(event);
       if (pen.kind === 'erase') this.#eraser.moveTo(p);
       else if (pen.kind === 'drag') this.#moveDrag(p);
+      else if (pen.kind === 'text') { if (Math.hypot(p.x - pen.start.x, p.y - pen.start.y) > this.#view.mmToScreen(MAX_TEXT_TAP_MM)) pen.start = { x: Infinity, y: 0 }; }
+      else if (pen.kind === 'part') this.#call('onPart', 'move', pen.transform.toPage(p));
       else this.#moveLasso(p);
     }
     if (pen.kind === 'lasso') this.#live.drawLasso(pen.path, pen.bounds);
@@ -557,9 +636,23 @@ export class PageView {
     return fresh;
   }
 
+  #trackTap(tap, e) { const { x, y } = this.#at(e); tap.travel = Math.max(tap.travel, Math.hypot(x - tap.start.x, y - tap.start.y)); }
+
   /** 被系統中斷時，已經寫的部分仍要交出。 */
   #penUp(e, isCancelled) {
     const pen = this.#pen;
+    if (pen.tap && !isCancelled) {
+      this.#trackTap(pen.tap, e);
+      if (performance.now() - pen.tap.at <= MAX_TAP_MILLIS && pen.tap.travel <= this.#view.mmToScreen(MAX_TAP_TRAVEL_MM)) {
+        clearTimeout(pen.holdTimer);
+        pen.live.cancel();
+        this.#pen = null;
+        this.#view.isLocked = false;
+        this.#live.clear();
+        this.#schedule();
+        return;
+      }
+    }
     // 最後一次移動可能併進提筆的事件。這時筆壓是 0，沿用前一點的。
     // 書寫中的畫布不必再畫，交出時會換成完成的樣子。
     if (!isCancelled && pen.kind === 'write') {
@@ -573,6 +666,10 @@ export class PageView {
       this.#view.isLocked = false;
       this.#live.clear();
       if (!isCancelled) this.#finishLasso(pen.path);
+    } else if (pen.kind === 'text') {
+      this.#pen = null;
+      const index = isCancelled || pen.start.x === Infinity ? null : this.#view.pageAt(pen.start);
+      if (index !== null) this.#call('onTextTap', this.#entries[index].id, this.#view.transform.ofPage(index).toPage(pen.start));
     } else if (pen.kind === 'drag' && isCancelled) {
       this.#cancelDrag();
       this.#pen = null;
@@ -591,14 +688,15 @@ export class PageView {
     };
   };
 
-  #startWriting(e, p) {
+  /** tap 是這一筆同時結束了元件的調整，見 #penUp。 */
+  #startWriting(e, p, tap) {
     const index = this.#view.pageAt(p), entry = index === null ? null : this.#entries[index];
     if (!entry) return;
     const version = this.#tool === 'highlighter' ? HIGHLIGHTER_PEN : penFor(this.#style.line);
     const style = this.#style, live = this.#engine.startLive({ ...version, ...style });
     const { widthMicrometers, color, pressurePercent } = style, perMm = this.#view.mmToScreen(1), now = performance.now();
     const transform = this.#view.transform.ofPage(index);
-    this.#pen = { kind: 'write', id: e.pointerId, entry, live, version, transform, hasFailed: false, style: { widthMicrometers, color, pressurePercent }, holdTimer: 0 };
+    this.#pen = { kind: 'write', id: e.pointerId, entry, live, version, transform, hasFailed: false, style: { widthMicrometers, color, pressurePercent }, holdTimer: 0, tap };
     const down = this.#sample(e), clock = new PenClock(down, now);
     Object.assign(this.#pen, {
       clock,
@@ -1148,8 +1246,21 @@ export class PageView {
     this.#overlay.update({
       frame: found?.frame ?? null, similarity: onScreen, pixelsPerMm: this.#view.mmToScreen(1),
       degrees: this.#drag?.kind === 'rotate' && similarity ? degreesOf(this.#drag.turned + similarity.radians) : null,
+      part: this.#partOnScreen(),
       cursor: position && { ...position, radius: this.#view.mmToScreen(diameterMm / 2) },
     });
+  }
+
+  #partOnScreen() {
+    const { pageId, part, attachedTo, moving } = this.#part ?? {}, entry = part && this.#find(pageId);
+    if (!entry || this.#view.isEmpty) return null;
+    const transform = this.#view.transform.ofPage(this.#entries.indexOf(entry)), toScreen = (p) => transform.toScreen(p);
+    // 途中由這裡代為顯示，筆跡已經隱藏。
+    const stroke = moving && entry.strokes?.find((s) => s.id === moving[0]);
+    return {
+      tips: part.tips.map(toScreen), sizeGrip: toScreen(sizeGripOf(part, this.#view.mmToScreen(1) / transform.scale)), attachedTo: attachedTo && toScreen(attachedTo),
+      ink: stroke ? { lines: part.lines.map((line) => line.map(toScreen)), color: stroke.color, width: (stroke.widthMicrometers / 100) * transform.scale } : null,
+    };
   }
 
   /** 筆在螢幕上時不解析也不畫 PDF。 */
@@ -1374,6 +1485,7 @@ export class PageView {
       selectionRect: outer
         ? { left: toHost(outer.left, left), top: toHost(outer.top, top), right: toHost(outer.right, left), bottom: toHost(outer.bottom, top) }
         : null,
+      typingAt: this.#typingAt(),
     };
     const key = JSON.stringify(change);
     if (key === this.#lastChange) return;

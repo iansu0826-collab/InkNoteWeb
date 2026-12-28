@@ -1,7 +1,7 @@
 /** 所有的筆記與資料夾。判斷都在 model.js。 */
 import { hideToast, openDialog, openMenu, toast } from '../dialog.js'
 import {
-  askColor, askName, askTarget, confirm, confirmForever, explainReadOnly, explainStorage,
+  askColor, askName, askTarget, confirm, confirmForever, explainInstall, explainReadOnly, explainStorage,
 } from './dialogs.js'
 import { h, icon, onLongPress } from './dom.js'
 import {
@@ -11,6 +11,10 @@ import {
 import { loadPreferences, loadView, savePreferences, saveView } from './preferences.js'
 import { Thumbnails } from './thumbnails.js'
 import { decodeText } from '../../edit/text.js'
+import { isAppleTouch, isStandalone } from '../../app/storage.js'
+
+/** 按了安裝教學的「稍後」。只記在這一次，從筆記回到清單時也不再顯示。 */
+let installSnoozedAt
 
 /** 很快完成的不顯示進度，畫面才不會閃爍。 */
 const BUSY_DELAY_MILLIS = 300
@@ -347,7 +351,7 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
   const DANGER = { kind: 'danger' }
 
   const notebookMenu = (notebook) => [
-    ['匯出備份…', () => exportNotebook(notebook)],
+    ['匯出…', () => exportNotebook(notebook)],
     ['重新命名…', () => renameNotebook(notebook)],
     ['移動到…', () => moveNotebook(notebook)],
     ...(notebook.readOnly ? [['為什麼只能看？', () => explainReadOnly(notebook, signal)]] : []),
@@ -424,10 +428,12 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
       null,
       ['依最近修改排序', sort('modified'), { checked: preferences.sort === 'modified' }],
       ['依名稱排序', sort('name'), { checked: preferences.sort === 'name' }],
+      ...(isStandalone() ? [] : [null, ['安裝教學', showInstall]]),
       ...(updates?.check ? [null, ['檢查更新', checkUpdate]] : []),
     ]
   }
 
+  const showInstall = () => explainInstall((snapshot?.notebooks.length ?? 0) > 0, signal)
   const showStorage = () => explainStorage(status, (snapshot?.notebooks.length ?? 0) > 0, signal)
 
   // ---- 畫面 ----
@@ -625,21 +631,24 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
       )
       return
     }
-    const top = topNotice({ snapshot, status, snoozed: preferences.snoozed, now: Date.now() })
+    const top = topNotice({ snapshot, status, snoozed: { ...preferences.snoozed, home: installSnoozedAt }, canInstall: isAppleTouch(), now: Date.now() })
     if (!top) return
     const later = () => {
-      preferences.snoozed[top.kind] = Date.now()
-      savePreferences(preferences)
+      if (top.kind === 'home') installSnoozedAt = Date.now()
+      else {
+        preferences.snoozed[top.kind] = Date.now()
+        savePreferences(preferences)
+      }
       render()
     }
     notice.append(
       h('div', { class: 'notice-card is-notice' },
         icon('notice'),
-        h('p', { text: top.text }),
+        h('p', {}, top.title && h('strong', { text: top.title }), top.text),
         h('span', { class: 'notice-actions' },
           textButton('稍後', 'later', later, 'button is-plain'),
           top.kind === 'home'
-            ? textButton('怎麼做', 'notice', showStorage)
+            ? textButton('怎麼做', 'notice', showInstall)
             : textButton('查看', 'notice', () => show('all', { onlyDue: true })))),
     )
   }

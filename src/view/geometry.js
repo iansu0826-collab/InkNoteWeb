@@ -141,6 +141,8 @@ export class ViewState {
   #stack = new PageStack(0);
   #actualScale = 0;
   #footer = 0;
+  /** 打字時螢幕鍵盤蓋住下方多少，要能把內容捲到它上面。 */
+  #covered = 0;
   /** 還不知道畫布大小時，先記住要顯示哪一頁。 */
   #firstPage = 0;
   /** 畫布大小改變前看到的位置。移動畫面之後才重新記錄，來回旋轉才不會越偏越多。 */
@@ -317,7 +319,13 @@ export class ViewState {
     this.renderedScale = this.transform.scale;
   }
 
-  #limited(next) { return next.within(this.viewport, this.#stack.size(this.#footer / next.scale)); }
+  set covered(value) {
+    if (value === this.#covered) return;
+    this.#covered = value;
+    this.transform = this.#limited(this.transform);
+  }
+
+  #limited(next) { return next.within(this.viewport, this.#stack.size((this.#footer + this.#covered) / next.scale)); }
 
   #show(next) {
     this.#anchor = null;

@@ -2,10 +2,12 @@
  * 筆、螢光筆、橡皮擦與工具列的偏好。不碰 DOM，內容不可變，改了就換成新物件。
  *
  * Prefs { pen: Style, highlighter: Style, colors: number[12], widths: number[5]（0.001 毫米）, highlighterColors: number[12],
- *   highlighterWidths: number[3], colorCount, widthCount, highlighterColorCount, eraserMode: 'stroke'|'partial', eraserMm, shapes, circuits }
+ *   highlighterWidths: number[3], colorCount, widthCount, highlighterColorCount, eraserMode: 'stroke'|'partial', eraserMm, shapes, circuits,
+ *   scribble（來回塗掉筆跡）,   text: { format, align }（新的文字框，見 edit/text.js） }
  * 工具列只顯示前幾格，其餘的保留，加回來時仍是原本的設定。格子以位置辨認：調整途中可以與別格相同，不可合併。
  */
 import { DEFAULT_STYLE, LINES } from '../../core/pens.js'
+import { DEFAULT_FORMAT, MAX_SIZE, MIN_SIZE } from '../../edit/text.js'
 
 const KEY = 'inknote.editor'
 
@@ -52,6 +54,8 @@ const DEFAULTS = Object.freeze({
   eraserMm: DEFAULT_ERASER_MM,
   shapes: true,
   circuits: true,
+  scribble: true,
+  text: { format: [...DEFAULT_FORMAT], align: 'left' },
 })
 
 const isBetween = (value, [low, high]) => value >= low && value <= high
@@ -76,6 +80,13 @@ function validHighlighter(saved) {
   const isValid = Number.isInteger(widthMicrometers) && isBetween(widthMicrometers / 1000, HIGHLIGHTER_WIDTH_RANGE_MM)
     && Number.isInteger(color) && color === (color | 0) && isBetween(opacityOf(color), OPACITY_RANGE)
   return isValid ? { widthMicrometers, color, pressurePercent: null } : DEFAULTS.highlighter
+}
+
+function validText(saved) {
+  const { format, align } = saved ?? {}
+  const isValid = Array.isArray(format) && format.length === 3 && format.every(Number.isInteger) && isBetween(format[0], [MIN_SIZE, MAX_SIZE])
+    && isBetween(format[1], [0, 3]) && isOpaque(format[2]) && ['left', 'center', 'right'].includes(align)
+  return isValid ? { format, align } : DEFAULTS.text
 }
 
 const isOpaque = (color) => Number.isInteger(color) && color === (color | 0) && color >>> 24 === 0xff
@@ -122,6 +133,8 @@ export function loadPrefs(storage) {
     eraserMm: Number.isFinite(saved?.eraserMm) ? snapEraser(saved.eraserMm) : DEFAULT_ERASER_MM,
     shapes: saved?.shapes !== false,
     circuits: saved?.circuits !== false,
+    scribble: saved?.scribble !== false,
+    text: validText(saved?.text),
   }
 }
 
@@ -151,8 +164,8 @@ export function adjustSlot(prefs, key, index, part) {
 /** 一排放不下時分成兩排。以筆與螢光筆中較多的計算，換工具時畫布才不會跳動。 */
 export function needsTwoRows(width, { colorCount, highlighterColorCount, widthCount, highlighterWidths }) {
   const slots = Math.max(colorCount, highlighterColorCount) + Math.max(widthCount, highlighterWidths.length)
-  // 九個按鈕、四條分隔線、格子，以及左右各留給名稱與四個按鈕的寬度。
-  return width < 9 * 44 + 4 * 13 + slots * 40 + 2 * 190
+  // 十個按鈕、四條分隔線、格子，以及左右各留給名稱與四個按鈕的寬度。
+  return width < 10 * 44 + 4 * 13 + slots * 40 + 2 * 190
 }
 
 /** 橡皮擦目前的工具名稱。 */
@@ -163,11 +176,11 @@ export const isEraser = (tool) => tool === 'eraser-stroke' || tool === 'eraser-p
 /**
  * 按下工具的結果：第一下選用（'select'），已經在使用時第二下才調整（'adjust'）。
  *
- * @param {'pen'|'highlighter'|'eraser'|'lasso'} button
+ * @param {'text'|'pen'|'highlighter'|'eraser'|'lasso'} button
  */
 export function pressResult(button, tool) {
-  // 圈選沒有可以調整的。
-  if (button === 'lasso') return 'select'
+  // 圈選沒有可以調整的，打字的設定一直顯示。
+  if (button === 'lasso' || button === 'text') return 'select'
   return (button === 'eraser' ? isEraser(tool) : tool === button) ? 'adjust' : 'select'
 }
 

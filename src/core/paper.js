@@ -18,6 +18,12 @@ export function placeOn(from, to, fit) {
   return { scale, radians: 0, dx: (to.width - from.width * scale) / 2, dy: (to.height - from.height * scale) / 2 };
 }
 
+/** 改用 target { width, height, fit, turns } 輸出時的 { paper, by }。turns 是紙張轉成和頁面相同的方向，by 見 placeOn。 */
+export function changedPaper(page, { width, height, fit, turns }) {
+  const isTurned = turns && (page.width > page.height) !== (width > height), paper = isTurned ? { width: height, height: width } : { width, height };
+  return { paper, by: placeOn(page, paper, fit) };
+}
+
 // ---- 底圖 PDF ----
 //
 // page.pdf { fileId, pdfPage, place?:{ scale, left, top } }：第幾頁由 0 開始；scale 是 PDF 的 1 pt（1/72 吋）等於幾個頁面單位，

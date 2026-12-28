@@ -10,10 +10,12 @@ import { mm } from '../core/units.js';
 import {
   archivedFiles, archivedObject, archivedPdf, centerOnPaper, duplicated, bottomOrder, croppedTo, fileIdsIn, inDrawingOrder, insertedSize, objectBounds, objectMoved, resized, turned, topOrder, withinReach,
 } from '../edit/objects.js';
+import { scribbledOut } from '../edit/scribble.js';
 import {
   isIdentity, mapPoint, nearestPaper, pastePlacement, placeOnPages, restyleStroke, rotationAbout, selectionAngle, shiftInto, strokesBounds, totalTurn,
   transformStroke,
 } from '../edit/selection.js';
+import { measureText } from '../engine/text.js';
 import { decodeInputs, encodeInputs } from '../format/strokeInput.js';
 import { recognizeCircuit } from '../recognize/circuit.js';
 import { MIN_SYMBOL_TRAVEL_MM } from '../recognize/hold.js';
@@ -22,7 +24,10 @@ import { shapeInputs } from '../recognize/shapeInputs.js';
 import { SNAP_REACH, snapDrawing } from '../recognize/snap.js';
 import { StoreError } from '../store/errors.js';
 import { EditHistory, inverseEdit } from './history.js';
+import { notebookImage, notebookPdf } from './notebook-export.js';
+import { PartAdjuster } from './part-adjuster.js';
 import { SaveQueue, checkChanges } from './save-queue.js';
+import { TextTyping } from './text-typing.js';
 
 /** 記憶體中最多保留幾頁的筆跡。其他頁面需要時再讀取。 */
 const MAX_CACHED_PAGES = 16;
@@ -184,7 +189,9 @@ class Controller extends EventTarget {
     notebook: null, pages: [], currentPageId: null, zoom: 1, tool: 'pen', eraserSize: DEFAULT_ERASER_MM,
     penStyle: DEFAULT_STYLE, canUndo: false, canRedo: false, saveState: 'saved', saveError: null,
     selection: null, suggestions: [], readOnly: false, canPaste: false,
-    recognizesShapes: true, recognizesCircuits: true,
+    recognizesShapes: true, recognizesCircuits: true, scribbleErases: true,
+    /** 正在打字的文字框見 app/text-typing.js；typingAt 是它的左上角 { left, top, scale }，CSS 像素。 */
+    typing: null, typingAt: null, textStyle: null,
   };
 
   /** pageId → Map(id → Stroke)，越後面越近才用過。包含還沒寫入的變更。 */
@@ -227,8 +234,38 @@ class Controller extends EventTarget {
   #held = null;
   /** 與 state.suggestions 一一對應：{ strokes, drawing }。 */
   #replacements = [];
+  #typing = new TextTyping({
+    paperOf: (pageId) => paperOf(this.#state.pages.find((p) => p.id === pageId)),
+    objectsOf: (pageId) => this.#objectsNow(pageId),
+    visibleRight: (pageId) => this.#view?.visibleArea?.(pageId)?.right ?? Infinity,
+    replace: (pageId, original, fields) => {
+      const added = fields && {
+        kind: 'text', fileId: null, crop: { left: 0, top: 0, right: 1, bottom: 1 }, createdAt: this.#now(), ...fields,
+        ...(!original && { id: this.#reserveIds(1), order: topOrder(this.#objectsNow(pageId)) }),
+      };
+      const edits = [{ pageId, removed: [], added: [], removedObjects: original ? [original] : [], addedObjects: added ? [added] : [] }];
+      this.#commit(edits.map(asChange), { type: 'edit', edits });
+      this.#view?.applyEdits(edits);
+    },
+    show: () => this.#showTyping(),
+    measure: (...args) => this.#measure(...args),
+  });
+  #measure;
+  /** 剛插入、還可以調整的電路元件。 */
+  #parts = new PartAdjuster({
+    strokesOf: (pageId, ids) => { const strokes = ids.map((id) => this.#cache.get(pageId)?.get(id)); return strokes.every(Boolean) ? strokes : null; },
+    existing: (pageId, ids) => this.#wiresOn(pageId, new Set(ids)),
+    save: (pageId, removed, lines) => {
+      const added = removed.map((s, i) => ({ ...s, inputs: encodeInputs(shapeInputs(lines[i])) }));
+      const edits = [{ pageId, removed, added }];
+      this.#commit(edits.map(asChange), { type: 'edit', edits });
+      this.#view?.applyEdits(edits);
+      return added;
+    },
+    show: (shown) => this.#view?.setPart(shown),
+  });
 
-  constructor({ store, engine, createView, notebookId, now = Date.now, page = globalThis.document, retryDelays, timeouts = TIMEOUTS, pdfReader = () => import('../pdf/read.js'),
+  constructor({ store, engine, createView, notebookId, now = Date.now, page = globalThis.document, retryDelays, timeouts = TIMEOUTS, pdfReader = () => import('../pdf/read.js'), measure = measureText,
     recognize = { shape: recognizeShape, circuit: recognizeCircuit } }) {
     super();
     this.#store = store;
@@ -239,6 +276,8 @@ class Controller extends EventTarget {
     this.#page = page;
     this.#recognize = recognize;
     this.#pdfReader = pdfReader;
+    this.#measure = measure;
+    this.#state.textStyle = this.#typing.style;
     this.#timeouts = timeouts;
     this.#queue = new SaveQueue({
       write: (changes) => store.apply(notebookId, this.#withOrder(changes), this.#owner),
@@ -355,6 +394,8 @@ class Controller extends EventTarget {
       onHold: (pageId, hold) => this.#onHold(pageId, hold),
       onLasso: (pageId, ids, objectId) => this.#onLasso(pageId, ids, objectId),
       onSelectionDrag: (phase, pageId, drag) => this.#onSelectionDrag(phase, pageId, drag),
+      onPart: (phase, point, unitsPerMm) => this.#onPart(phase, point, unitsPerMm),
+      onTextTap: (pageId, point) => this.#onTextTap(pageId, point),
       onViewChange: (change) => this.#onViewChange(change),
       onLoadPage: (pageId) => { this.#showStrokes(pageId); },
       readFile: (fileId) => this.#store.file(fileId),
@@ -420,9 +461,10 @@ class Controller extends EventTarget {
     await this.#queue.flush();
   }
 
-  /** 結束進行中的書寫與擦除，之後的操作順序才正確。 */
+  /** 結束進行中的書寫、擦除與打字，之後的操作順序才正確。 */
   #settle() {
-    return this.#view?.settle();
+    this.#view?.settle();
+    this.finishTyping();
   }
 
   async #idle() {
@@ -499,6 +541,7 @@ class Controller extends EventTarget {
     steps.forEach((step) => this.#history.record(step));
     if (pages !== this.#state.pages) this.#showPages(pages);
     this.#patchHistory();
+    this.#parts.onStrokesChanged();
   }
 
   /**
@@ -523,7 +566,8 @@ class Controller extends EventTarget {
   }
 
   #patchHistory() {
-    this.#patch({ canUndo: this.#history.canUndo, canRedo: this.#history.canRedo });
+    const steps = this.#state.typing ? this.#typing : this.#history;
+    this.#patch({ canUndo: steps.canUndo, canRedo: steps.canRedo });
   }
 
   #hasPage(pageId) {
@@ -580,7 +624,7 @@ class Controller extends EventTarget {
 
   /** 變更都在佇列或資料庫裡，所以釋放後隨時可以重新讀取。 */
   #releasePages(latest) {
-    const isUsed = (id) => id === latest || id === this.#state.currentPageId || id === this.#selected?.pageId || this.#pinned.has(id);
+    const isUsed = (id) => id === latest || id === this.#state.currentPageId || id === this.#selected?.pageId || id === this.#parts.pageId || id === this.#state.typing?.pageId || this.#pinned.has(id);
     for (const id of [...this.#cache.keys()]) {
       if (this.#cache.size <= MAX_CACHED_PAGES) return;
       if (!isUsed(id)) this.#forget(id);
@@ -646,6 +690,11 @@ class Controller extends EventTarget {
     try {
       const stroke = { erasures: null, radians: 0, ...draft, id: this.#reserveIds(1) };
       const edits = [{ pageId, removed: [], added: [stroke] }];
+      const gone = this.#scribbledOut(pageId, stroke);
+      if (gone.length > 0) {
+        this.#scribble(pageId, stroke, gone);
+        return null;
+      }
       this.#commit(edits.map(asChange), { type: 'edit', edits });
       this.#remember(pageId, stroke);
       this.#select(null);
@@ -654,6 +703,25 @@ class Controller extends EventTarget {
       this.#report(error);
       return null;
     }
+  }
+
+  /** 這一筆塗掉了哪些筆跡。停頓後已經列出電路符號時是在畫圖，不算。 */
+  #scribbledOut(pageId, stroke) {
+    const { tool, scribbleErases, suggestions, zoom } = this.#state;
+    if (tool !== 'pen' || !scribbleErases || suggestions.length > 0 || !this.#cache.has(pageId)) return [];
+    return scribbledOut(pointsOf(inputsOf(stroke)), this.#strokesNow(pageId), stroke, zoom);
+  }
+
+  /** 先照常寫下，再刪除，算兩個步驟：誤判時復原一次，原本的字與剛畫的線都會回來，再一次才拿掉剛畫的線。 */
+  #scribble(pageId, stroke, gone) {
+    const wrote = { pageId, removed: [], added: [stroke] }, erased = { pageId, removed: [...gone, stroke], added: [] };
+    this.#commit([wrote, erased].map(asChange), { type: 'edit', edits: [wrote] }, { type: 'edit', edits: [erased] });
+    this.#dismiss();
+    // 畫面從來沒有顯示過完成的這一筆。
+    this.#view?.applyEdits([{ ...erased, removed: gone }]);
+    this.#select(null);
+    this.#onStrokesChanged();
+    this.dispatchEvent(Object.assign(new Event('scribbled'), { count: gone.length }));
   }
 
   #onErase(edits) {
@@ -676,10 +744,10 @@ class Controller extends EventTarget {
     return edits.filter((e) => this.#hasPage(e.pageId) && size(e) > 0);
   }
 
-  #onViewChange({ zoom, currentPageId, selectionRect }) {
+  #onViewChange({ zoom, currentPageId, selectionRect, typingAt = null }) {
     if (selectionRect !== undefined) this.#selectionRect = selectionRect;
     const isTurned = this.#hasPage(currentPageId) && currentPageId !== this.#state.currentPageId;
-    this.#patch({ zoom: zoom ?? this.#state.zoom, ...(isTurned && { currentPageId }) });
+    this.#patch({ zoom: zoom ?? this.#state.zoom, typingAt, ...(isTurned && { currentPageId }) });
     this.#patchSelection();
     if (!isTurned) return;
     if (this.#cache.has(currentPageId)) this.#load(currentPageId);
@@ -703,6 +771,7 @@ class Controller extends EventTarget {
 
   setTool(tool) {
     this.#settle();
+    if (tool !== this.#state.tool) this.#parts.finish();
     if (tool !== 'lasso') this.#select(null);
     this.#view?.setTool(tool);
     this.#patch({ tool });
@@ -726,10 +795,10 @@ class Controller extends EventTarget {
     this.#patch({ penStyle });
   }
 
-  /** 停頓時要不要換成圖形、列出電路符號。省略的不變。 */
-  setRecognition({ shapes = this.#state.recognizesShapes, circuits = this.#state.recognizesCircuits }) {
+  /** 停頓時要不要換成圖形、列出電路符號，以及來回塗要不要刪除筆跡。省略的不變。 */
+  setRecognition({ shapes = this.#state.recognizesShapes, circuits = this.#state.recognizesCircuits, scribble = this.#state.scribbleErases }) {
     if (!circuits) this.#dismiss();
-    this.#patch({ recognizesShapes: shapes, recognizesCircuits: circuits });
+    this.#patch({ recognizesShapes: shapes, recognizesCircuits: circuits, scribbleErases: scribble });
     this.#setHoldTravel();
   }
 
@@ -740,9 +809,10 @@ class Controller extends EventTarget {
 
   // ---- 復原與重做 ----
 
-  undo() { return this.#edit(() => this.#applyStep('nextUndo', () => this.#history.undo())); }
+  /** 打字途中只復原打的字。 */
+  undo() { return this.#state.typing ? this.#run(() => this.#typing.undo()) : this.#edit(() => this.#applyStep('nextUndo', () => this.#history.undo())); }
 
-  redo() { return this.#edit(() => this.#applyStep('nextRedo', () => this.#history.redo())); }
+  redo() { return this.#state.typing ? this.#run(() => this.#typing.redo()) : this.#edit(() => this.#applyStep('nextRedo', () => this.#history.redo())); }
 
   /** take 取出下一步，成功後才呼叫，失敗時可以再試一次。 */
   #applyStep(next, take) {
@@ -1026,6 +1096,7 @@ class Controller extends EventTarget {
 
   /** 重新選取或取消選取。只記編號，內容一律從頁面取得，才不會指向過時的筆跡。 */
   #select(selected) {
+    if (selected) this.#parts.finish();
     if (!selected && !this.#selected && !this.#drag) return;
     this.#turns = new Map();
     this.#setSelection(selected);
@@ -1256,42 +1327,86 @@ class Controller extends EventTarget {
     });
   }
 
-  /** place(紙張) 回傳 { text, width, height }，見 edit/text.js。 */
-  insertText(place) {
+  // ---- 打字 ----
+
+  #onTextTap(pageId, point) {
+    if (this.#state.readOnly || this.#blocked || !this.#cache.has(pageId)) return;
+    this.#dismiss();
+    this.#typing.tap(pageId, point);
+  }
+
+  #showTyping() {
+    const { typing, style: textStyle } = this.#typing, isNew = typing?.key !== this.#state.typing?.key;
+    // 立刻知道位置，輸入欄位才能在同一次觸碰裡取得焦點並跳出鍵盤。
+    const typingAt = isNew ? this.#view?.setTyping(typing) ?? null : this.#state.typingAt;
+    this.#patch({ typing, typingAt, textStyle });
+    this.#patchHistory();
+  }
+
+  /** 完成打字並存檔。存不進佇列時打的字還留在畫面上。 */
+  finishTyping() {
+    if (!this.#state.typing) return;
+    try {
+      this.#typing.finish();
+    } catch (error) {
+      this.#report(error);
+    }
+  }
+
+  /** 修改選取的文字框。 */
+  editSelectedText() {
     return this.#edit(() => {
-      const pageId = this.#state.currentPageId;
-      return pageId === null ? undefined : this.#insertObject(pageId, (paper) => ({ kind: 'text', fileId: null, ...place(paper) }));
+      const object = this.#selectedObject(), pageId = this.#selected?.pageId;
+      if (object?.kind !== 'text') return;
+      this.setTool('text');
+      this.#typing.edit(pageId, object);
     });
   }
 
-  /** 換上新的內容與大小，左上角留在原處。內容是 null 時刪除，完全相同時不改寫。 */
-  changeText(next) {
-    if (next === null) return this.selectionDelete();
-    return this.#editObject((it) => {
-      if (it.text === undefined || (next.text === it.text && next.width === it.width)) return it;
-      const moved = turned((next.width - it.width) / 2, (next.height - it.height) / 2, it.radians);
-      return { ...it, ...next, x: it.x + moved.x, y: it.y + moved.y };
-    });
+  typeText(text, caret, isComposing) { this.#typing.type(text, caret, isComposing); }
+  setTextFormat(change, from, to) { this.#typing.setFormat(change, from, to); }
+  setTextAlign(align) { this.#typing.setAlign(align); }
+  setTextWidth(width, isStep) { this.#typing.setWidth(width, isStep); }
+  showTextFormat(format) { this.#typing.showFormat(format); }
+
+  /** 捲到看得見第 caret 個字。covered 是螢幕鍵盤蓋住畫布下方多少 CSS 像素。 */
+  revealTyping(caret, covered) {
+    const { typing } = this.#state;
+    if (typing) this.#view?.reveal(typing.pageId, this.#typing.lineAt(caret), covered);
   }
 
-  get selectedText() { return this.#selectedObject()?.text === undefined ? null : this.#selectedObject(); }
-
-  /** 把電路符號放在目前這一頁看得見的中央並選取，之後與圈選的筆跡相同。lines 以原點為中心，見 recognize/parts.js。 */
-  insertPart(lines) {
+  /**
+   * 把電路元件放在目前這一頁靠近中央的空白處並開始調整，工具不變。part 見 edit/placed-part.js，style 是線的粗細與顏色。
+   */
+  insertPart(part, style = this.#state.penStyle) {
     return this.#edit(() => {
       const pageId = this.#state.currentPageId;
       if (pageId === null) return undefined;
       return this.#withStrokes([pageId], () => {
-        const paper = paperOf(this.#state.pages.find((p) => p.id === pageId));
-        const center = this.#view?.visibleCenter?.(pageId) ?? { x: paper.width / 2, y: paper.height / 2 };
-        const move = (by) => (line) => line.map((p) => ({ x: p.x + by.x, y: p.y + by.y }));
-        const placed = lines.map(move(center)), shift = shiftInto(paperRect(paper), boundsOf(placed.flat()));
-        const added = placed.map(move(shift)).map((line) => this.#newStroke(SHAPE_PEN, encodeInputs(shapeInputs(line)), { ...this.#state.penStyle, pressurePercent: null }));
-        this.setTool('lasso');
+        this.#parts.finish();
         this.#select(null);
-        this.#editStrokes([{ pageId, removed: [], added }]);
+        this.#dismiss();
+        const paper = paperOf(this.#state.pages.find((p) => p.id === pageId)), area = this.#view?.visibleArea?.(pageId) ?? paperRect(paper);
+        const inkBounds = this.#strokesNow(pageId).flatMap((s) => { try { return [strokesBounds([s])]; } catch { return []; } });
+        const placed = this.#parts.place(pageId, part, { paper, area, inkBounds, unitsPerMm: mm(1) / this.#state.zoom });
+        const added = placed.lines.map((line) => this.#newStroke(SHAPE_PEN, encodeInputs(shapeInputs(line)), { ...style, pressurePercent: null }));
+        const edits = [{ pageId, removed: [], added }];
+        this.#commit(edits.map(asChange), { type: 'edit', edits });
+        this.#view?.applyEdits(edits);
+        this.#parts.start(pageId, paper, placed, added);
       });
     });
+  }
+
+  /** 筆碰到調整中的元件。down 回傳是否抓到，沒有抓到時就結束調整。 */
+  #onPart(phase, point, unitsPerMm) {
+    if (phase === 'move') this.#parts.penMove(point);
+    else if (phase === 'up') this.#parts.penUp();
+    else {
+      if (!this.#state.readOnly && !this.#blocked && this.#parts.penDown(point, unitsPerMm)) return true;
+      this.#parts.finish();
+    }
+    return false;
   }
 
   duplicateObject() {
@@ -1313,7 +1428,7 @@ class Controller extends EventTarget {
   }
 
   /** 選取的圖片或 PDF，沒有時為 null。 */
-  get selectedImage() { return this.selectedText ? null : this.#selectedObject(); }
+  get selectedImage() { const object = this.#selectedObject(); return object?.kind === 'text' ? null : object; }
 
   selectionCopy() {
     return this.#run(() => {
@@ -1532,7 +1647,7 @@ class Controller extends EventTarget {
     const removed = recents.map((s) => (s.id === null ? written : strokes.get(s.id))).sort(byId);
     const style = { ...removed.at(-1), pressurePercent: null };
     const last = recents.at(-1), pen = isSymbol ? SHAPE_PEN : shapePenFor(lineOf(last.id === null ? written : strokes.get(last.id)));
-    const { lines } = this.#connected(drawing, strokes, new Set(removed));
+    const { lines } = this.#connected(drawing, pageId, new Set(removed.map((s) => s.id)));
     const added = lines.map((line) => this.#newStroke(pen, encodeInputs(shapeInputs(line)), style));
     const [startMillis, endMillis] = [recents[0].startMillis, recents.at(-1).endMillis];
     const shapes = added.map(({ id }, i) => ({ pageId, id, points: lines[i], startMillis, endMillis }));
@@ -1544,17 +1659,22 @@ class Controller extends EventTarget {
     this.#view?.applyEdits([edit]);
   }
 
-  /** 讓圖形接上附近的線。擦過的筆跡不知道還剩哪一段，所以略過。 */
-  #connected(drawing, strokes, replaced) {
+  /** 讓圖形接上附近的線。 */
+  #connected(drawing, pageId, replaced) {
+    return snapDrawing(drawing, this.#wiresOn(pageId, replaced), SNAP_REACH / Math.max(this.#state.zoom, 1));
+  }
+
+  /** 可以接上的既有筆跡，不含編號在 without 裡的。擦過的筆跡不知道還剩哪一段，所以略過。 */
+  #wiresOn(pageId, without) {
     const existing = [];
-    for (const stroke of strokes.values()) {
-      if (replaced.has(stroke) || stroke.erasures?.length > 0 || isHighlighter(stroke)) continue;
+    for (const stroke of this.#cache.get(pageId).values()) {
+      if (without.has(stroke.id) || stroke.erasures?.length > 0 || isHighlighter(stroke)) continue;
       try {
         const bounds = strokesBounds([stroke]);
         existing.push({ bounds, isShape: isShapePen(stroke), get points() { return pointsOf(inputsOf(stroke)); } });
       } catch { /* 損毀的筆跡不影響其他的 */ }
     }
-    return snapDrawing(drawing, existing, SNAP_REACH / Math.max(this.#state.zoom, 1));
+    return existing;
   }
 
   acceptSuggestion(index) {
@@ -1579,17 +1699,18 @@ class Controller extends EventTarget {
 
   // ---- 匯出 ----
 
-  /** 回傳 Blob。取消時丟出 signal.reason，與存檔狀態無關。pageIds 省略時匯出整本。 */
-  async exportPdf(onProgress, signal, pageIds = null) {
+  #exportable() {
+    return {
+      name: this.#state.notebook.name, pages: this.#state.pages, strokesOf: (id) => this.strokesOf(id), objectsOf: (id) => this.objectsOf(id),
+      fileOf: (id) => this.fileOf(id), engine: this.#engine,
+    };
+  }
+
+  /** 回傳 Blob。取消時丟出 signal.reason，與存檔狀態無關。options 見 notebook-export.js。 */
+  async exportPdf(onProgress, signal, options) {
     await this.#idle();
     await this.#settle();
-    // 匯出時才需要，不必拖慢開啟筆記。
-    const { exportPdf } = await import('../pdf/export.js');
-    const pages = pageIds ? this.#existing(pageIds) : this.#state.pages;
-    return exportPdf({
-      name: this.#state.notebook.name, pages, strokesOf: (id) => this.strokesOf(id), objectsOf: (id) => this.objectsOf(id),
-      fileOf: (id) => this.fileOf(id), engine: this.#engine, onProgress, signal,
-    });
+    return notebookPdf(this.#exportable(), onProgress, signal, options);
   }
 
   /** 把一頁做成範本，內容是只有一頁的 .inknote。 */
@@ -1648,15 +1769,11 @@ class Controller extends EventTarget {
     }
   }
 
-  /** 這一頁的圖片，見 engine/pageImage.js。 */
-  async exportImage(pageId, type) {
+  /** 一頁或圈選的筆跡的圖片，見 engine/pageImage.js。 */
+  async exportImage(pageId, options) {
     await this.#idle();
     await this.#settle();
-    const { pageImage } = await import('../engine/pageImage.js');
-    const [strokes, objects] = [await this.strokesOf(pageId), await this.objectsOf(pageId)];
-    const page = this.#state.pages.find((p) => p.id === pageId);
-    if (!page) throw new Error('這一頁已經不在');
-    return pageImage({ page, strokes, objects, fileOf: (id) => this.fileOf(id), engine: this.#engine, type });
+    return notebookImage(this.#exportable(), pageId, options);
   }
 
   /**
