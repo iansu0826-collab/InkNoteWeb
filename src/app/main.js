@@ -11,6 +11,7 @@ import { prepareImage } from '../ui/editor/images.js';
 import { exportNotebook } from '../ui/export/flow.js';
 import { notebookImage, notebookPdf } from './notebook-export.js';
 import { openDialog, toast } from '../ui/dialog.js';
+import { endTransition, holdClosing, playOpening } from '../ui/transition.js';
 
 const host = document.getElementById('app');
 let screen = null;
@@ -125,11 +126,16 @@ async function start() {
     }
   }
 
-  const showLibrary = () => show(async () => {
+  /** closing 是離開筆記的動畫要用的 { id, picture }。 */
+  const showLibrary = (closing = null) => show(async () => {
+    endTransition();
+    const shrink = closing && holdClosing(screen.node, closing.picture);
     screen?.destroy();
     host.replaceChildren();
     leaveNotebook = async () => true;
-    return mountLibrary(host, { store, engine, onOpen: showEditor, onImport: importArchive, onReread: rereadOriginal, onExport: exportFromLibrary, storageStatus, updates: window.inkNoteUpdate });
+    const library = mountLibrary(host, { store, engine, onOpen: showEditor, onImport: importArchive, onReread: rereadOriginal, onExport: exportFromLibrary, storageStatus, updates: window.inkNoteUpdate });
+    shrink?.(library, closing.id);
+    return library;
   });
 
   const showEditor = (notebookId) => show(async () => {
@@ -150,8 +156,11 @@ async function start() {
       lock.release();
       throw error;
     }
-    screen?.destroy();
-    host.replaceChildren();
+    endTransition();
+    // 從縮圖打開時，清單多留一下，由動畫移除。
+    const opening = screen?.opening?.(notebookId) ?? null, list = opening && screen.node;
+    screen?.destroy({ keepsNode: opening !== null });
+    if (!list) host.replaceChildren();
     let isLeaving = false;
     const editor = mountEditor(host, {
       controller,
@@ -159,6 +168,12 @@ async function start() {
       async onBack() {
         if (isLeaving) return;
         isLeaving = true;
+        let picture = null;
+        try {
+          picture = controller.picture();
+        } catch (error) {
+          console.error('沒有關閉的動畫', error);
+        }
         try {
           await controller.close();
           lock.release();
@@ -181,10 +196,11 @@ async function start() {
         }
         // 筆記都存好了才換新版本。回傳 true 代表正在重新載入。
         if (await window.inkNoteUpdate?.apply().catch(console.error)) return;
-        await showLibrary();
+        await showLibrary({ id: notebookId, picture });
       },
     });
     controller.attachView(editor.viewHost);
+    if (list) playOpening({ editor: editor.node, list, opening, pageRect: () => controller.pageRect, whenShown: () => controller.whenShown() });
     /** 存好並回到清單。回傳是否已經存好。 */
     const leaveFor = async (reason) => {
       if (isLeaving) return false;

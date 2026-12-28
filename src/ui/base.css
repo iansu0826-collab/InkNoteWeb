@@ -1,4 +1,4 @@
-/* 全站共用：顏色、尺寸、按鈕、欄位、對話框、選單與提示。配色來自三星版的 Color.kt。
+/* 全站共用：顏色、尺寸、按鈕、欄位、對話框、選單與提示。主色來自三星版的 Color.kt，其他與它相同，是 Material 3 的預設值。
    預設跟著系統切換深淺色；要固定時在 <html> 加 data-theme="light" 或 "dark"。 */
 :root {
   color-scheme: light dark;
@@ -7,26 +7,26 @@
   --on-primary: light-dark(#ffffff, #00344a);
   --primary-container: light-dark(#23759b, #005c7d);
   --on-primary-container: light-dark(#ffffff, #f4f9ff);
-  --secondary-container: light-dark(#cfeafd, #294351);
-  --on-secondary-container: light-dark(#344d5c, #bdd8ea);
-  --error: light-dark(#ba1a1a, #ffb4ab);
-  --on-error: light-dark(#ffffff, #690005);
-  --error-container: light-dark(#ffdad6, #93000a);
-  --on-error-container: light-dark(#410002, #ffdad6);
+  --secondary-container: light-dark(#e8def8, #4a4458);
+  --on-secondary-container: light-dark(#1d192b, #e8def8);
+  --error: light-dark(#b3261e, #f2b8b5);
+  --on-error: light-dark(#ffffff, #601410);
+  --error-container: light-dark(#f9dedc, #8c1d18);
+  --on-error-container: light-dark(#410e0b, #f9dedc);
   /* 需要留意但沒有出錯。 */
   --notice: light-dark(#8a5000, #ffb868);
 
-  --surface: light-dark(#f7f9fd, #101416);
-  --surface-low: light-dark(#f2f4f7, #191c1f);
-  --surface-container: light-dark(#eceef1, #1d2023);
-  --surface-high: light-dark(#e6e8ec, #272a2d);
-  --surface-highest: light-dark(#e0e3e6, #323538);
-  --on-surface: light-dark(#191c1f, #e0e3e6);
-  --on-surface-variant: light-dark(#40484e, #bfc8cf);
-  --outline: light-dark(#70787e, #899298);
-  --outline-variant: light-dark(#bfc8cf, #40484e);
-  --inverse-surface: light-dark(#2d3133, #e0e3e6);
-  --on-inverse-surface: light-dark(#eff1f4, #2d3133);
+  --surface: light-dark(#fef7ff, #141218);
+  --surface-low: light-dark(#f7f2fa, #1d1b20);
+  --surface-container: light-dark(#f3edf7, #211f26);
+  --surface-high: light-dark(#ece6f0, #2b2930);
+  --surface-highest: light-dark(#e6e0e9, #36343b);
+  --on-surface: light-dark(#1d1b20, #e6e0e9);
+  --on-surface-variant: light-dark(#49454f, #cac4d0);
+  --outline: light-dark(#79747e, #938f99);
+  --outline-variant: light-dark(#cac4d0, #49454f);
+  --inverse-surface: light-dark(#322f35, #e6e0e9);
+  --on-inverse-surface: light-dark(#f5eff7, #322f35);
   --inverse-primary: light-dark(#87cff9, #00668a);
   --scrim: rgb(0 0 0 / 0.4);
 
@@ -180,7 +180,7 @@ button:disabled { cursor: default; opacity: 0.4; }
   padding: 0;
   border: 0;
   border-radius: var(--radius-l);
-  background: var(--surface-low);
+  background: var(--surface-high);
   color: inherit;
   box-shadow: var(--shadow);
   overflow: hidden;
@@ -196,8 +196,9 @@ button:disabled { cursor: default; opacity: 0.4; }
 }
 .dialog-title {
   padding: 22px 24px 10px;
-  font-size: 1.25rem;
+  font-size: 1.375rem;
   line-height: 1.35;
+  font-weight: 400;
   overflow-wrap: anywhere;
 }
 .dialog-body {
@@ -238,12 +239,12 @@ button:disabled { cursor: default; opacity: 0.4; }
   border: 0;
   border-radius: var(--radius-m);
   background: var(--surface-container);
-  color: inherit;
+  color: var(--on-surface);
   box-shadow: var(--shadow);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-.menu[open] { animation: fade-in 0.1s ease-out; }
+.menu[open] { animation: fade-in var(--motion-fade) var(--motion-easing); }
 .menu::backdrop { background: transparent; }
 .menu-item {
   display: flex;
@@ -259,6 +260,7 @@ button:disabled { cursor: default; opacity: 0.4; }
 .menu-item:active:not(:disabled) { background: var(--selected); }
 .menu-item:focus-visible { outline-offset: -3px; }
 @media (hover: hover) { .menu-item:hover:not(:disabled) { background: var(--hovered); } }
+.menu-note { display: block; font-size: 0.75rem; opacity: 0.75; }
 .menu-mark { flex: none; width: 1.1em; color: var(--primary); font-weight: 700; }
 .menu-separator { height: 1px; margin: 6px 8px; background: var(--outline-variant); }
 

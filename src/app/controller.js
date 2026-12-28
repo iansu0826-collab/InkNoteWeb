@@ -192,6 +192,8 @@ class Controller extends EventTarget {
     recognizesShapes: true, recognizesCircuits: true, scribbleErases: true,
     /** 正在打字的文字框見 app/text-typing.js；typingAt 是它的左上角 { left, top, scale }，CSS 像素。 */
     typing: null, typingAt: null, textStyle: null,
+    /** 旋轉角度要顯示在哪裡、最後一頁的下緣，見 PageView 的 #emitChange。不顯示時為 null。 */
+    angleAt: null, footerTop: null,
   };
 
   /** pageId → Map(id → Stroke)，越後面越近才用過。包含還沒寫入的變更。 */
@@ -744,10 +746,10 @@ class Controller extends EventTarget {
     return edits.filter((e) => this.#hasPage(e.pageId) && size(e) > 0);
   }
 
-  #onViewChange({ zoom, currentPageId, selectionRect, typingAt = null }) {
+  #onViewChange({ zoom, currentPageId, selectionRect, typingAt = null, angleAt = null, footerTop = null }) {
     if (selectionRect !== undefined) this.#selectionRect = selectionRect;
     const isTurned = this.#hasPage(currentPageId) && currentPageId !== this.#state.currentPageId;
-    this.#patch({ zoom: zoom ?? this.#state.zoom, typingAt, ...(isTurned && { currentPageId }) });
+    this.#patch({ zoom: zoom ?? this.#state.zoom, typingAt, angleAt, footerTop, ...(isTurned && { currentPageId }) });
     this.#patchSelection();
     if (!isTurned) return;
     if (this.#cache.has(currentPageId)) this.#load(currentPageId);
@@ -1077,9 +1079,23 @@ class Controller extends EventTarget {
   /** 最近幾筆的輸入品質，只有數字。 */
   inputStats() { return this.#view?.inputStats() ?? []; }
 
-  fitWidth() { this.#view?.fitWidth(); }
+  /** 在 100% 與整頁之間切換。 */
+  toggleZoom() { this.#view?.toggleZoom(); }
 
-  setActualSize() { this.#view?.setActualSize(); }
+  /** 打開與離開的動畫使用，見 PageView。picture 會先交出途中的書寫與打字。 */
+  get pageRect() { return this.#view?.pageRect ?? null; }
+  whenShown() { return this.#view?.whenShown() ?? Promise.resolve(); }
+  picture() { this.#settle(); return this.#view?.picture() ?? null; }
+
+  /** 不列入復原。 */
+  async rename(name) {
+    try {
+      this.#patch({ notebook: await this.#store.renameNotebook(this.#notebookId, name) });
+    } catch (error) {
+      console.error(error);
+      this.#report(Object.assign(new Error('名稱沒有更改，請再試一次。'), { isNotice: true }));
+    }
+  }
 
   // ---- 圈選 ----
 

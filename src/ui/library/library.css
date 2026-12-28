@@ -5,6 +5,8 @@
   position: fixed;
   inset: 0;
   display: flex;
+  /* 直向與小視窗最多四欄，橫向五欄，與三星版相同。 */
+  --columns: 4;
   padding: var(--safe-top) var(--safe-right) 0 var(--safe-left);
   background: var(--surface);
   color: var(--on-surface);
@@ -70,11 +72,9 @@
   border-radius: var(--radius-l);
   background: var(--surface-high);
   box-shadow: var(--shadow);
-  animation: library-slide 0.18s ease-out;
 }
 .library-scrim { display: none; position: absolute; inset: 0; z-index: 2; background: var(--scrim); }
-.is-covered .library-scrim { display: block; animation: fade-in 0.18s; }
-@keyframes library-slide { from { transform: translateX(-100%); } }
+.is-covered .library-scrim { display: block; }
 
 .side-row {
   display: flex;
@@ -100,7 +100,7 @@
 .side-open .icon { color: var(--folder, currentColor); }
 .side-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .side-count { color: var(--on-surface-variant); font-size: 0.875rem; }
-.side-open.storage { width: 100%; font-size: 0.875rem; color: var(--on-surface-variant); }
+.side-open.storage { flex: none; width: 100%; font-size: 0.875rem; color: var(--on-surface-variant); }
 .storage.is-notice .icon { color: var(--notice); }
 .storage.is-ok .icon { color: var(--primary); }
 .rail-button.storage.is-notice::after {
@@ -131,7 +131,7 @@
   white-space: nowrap;
   font-size: 1.375rem;
   line-height: 32px;
-  font-weight: 500;
+  font-weight: 400;
 }
 button.crumb { color: var(--primary); }
 .crumb-mark { color: var(--outline); }
@@ -141,7 +141,7 @@ button.crumb { color: var(--primary); }
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 12px 24px calc(110px + var(--safe-bottom)) 16px;
+  padding: 12px 26px calc(110px + var(--safe-bottom)) 16px;
   outline: none;
 }
 
@@ -161,13 +161,8 @@ button.crumb { color: var(--primary); }
 .notice-card .icon { color: var(--notice); }
 .notice-actions { display: flex; margin-inline-start: auto; }
 
-.folder-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(120px, (100% - 24px) / 3), 1fr));
-  gap: 12px;
-  margin-bottom: 28px;
-}
-.folder-card { position: relative; max-width: 150px; height: 116px; }
+.folder-grid { display: flex; flex-wrap: wrap; gap: 18px; margin-bottom: 28px; }
+.folder-card { position: relative; width: 96px; height: 96px; }
 .folder-open {
   position: absolute;
   inset: 0;
@@ -178,35 +173,37 @@ button.crumb { color: var(--primary); }
   overflow: hidden;
   text-align: start;
 }
-.folder-paper { position: absolute; top: 10px; left: 22%; width: 56%; height: 40px; border-radius: 3px; background: #fff; }
+.folder-paper { position: absolute; top: 10px; left: 17px; width: 62px; height: 40px; border-radius: 3px; background: #fff; }
 /* 混成深色，白字在每種顏色上都看得清楚。 */
 .folder-front {
   position: absolute;
-  inset: 26px 0 0;
+  inset: 28px 0 0;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: 8px 10px;
+  padding: 6px 9px;
   background: color-mix(in srgb, var(--folder) 30%, #4a4a4a);
   color: #fff;
 }
-.folder-count { font-size: 0.75rem; color: #ddd; }
+.folder-count { font-size: 0.6875rem; color: #ddd; }
 .folder-name {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   overflow: hidden;
   overflow-wrap: anywhere;
-  font-size: 0.8125rem;
+  font-size: 0.75rem;
   line-height: 1.3;
   font-weight: 600;
 }
-.folder-card > .icon-button { position: absolute; top: 26px; right: 0; color: #fff; }
+/* 長按也能打開，所以小小的就好。 */
+.folder-card > .icon-button { position: absolute; top: 20px; right: -8px; color: #fff; }
+.folder-card > .icon-button .icon, .card-row > .icon-button .icon { width: 18px; height: 18px; }
 
 .notebook-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(max(150px, (100% - 96px) / 5), 1fr));
-  gap: 24px;
+  grid-template-columns: repeat(auto-fill, minmax(max(150px, (100% - (var(--columns) - 1) * 24px) / var(--columns)), 1fr));
+  gap: 28px 24px;
 }
 .notebook-card { min-width: 0; }
 .cover {
@@ -228,7 +225,9 @@ button.crumb { color: var(--primary); }
 }
 .cover:active::after { background: rgb(0 0 0 / 0.08); }
 .cover-picture { position: absolute; inset: 0; display: grid; place-items: center; color: #bfc8cf; }
-.cover-picture canvas { width: 100%; height: 100%; }
+/* 只顯示最上面的一塊正方形。橫向的紙張比較矮，下面露出桌面，才看得出紙張到哪裡。 */
+.cover-picture:has(canvas) { place-items: start; background: #dadada; }
+.cover-picture canvas { display: block; width: 100%; }
 .cover-picture > .icon { width: 40px; height: 40px; }
 .cover-failed { color: #70787e; font-size: 0.875rem; }
 .cover-badge {
@@ -241,24 +240,26 @@ button.crumb { color: var(--primary); }
   color: #fff;
   font-size: 0.75rem;
 }
-.card-row { display: flex; align-items: flex-start; padding-top: 6px; }
-.card-label { flex: 1; min-width: 0; padding: 4px 0 0 4px; }
+.card-row { position: relative; padding: 10px 0 2px; }
+.card-label { text-align: center; }
 .card-label h2 {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   overflow: hidden;
+  /* 讓出右邊的「⋯」，左邊也一樣才會置中。 */
+  margin-inline: 24px;
   overflow-wrap: anywhere;
-  font-size: 0.9375rem;
-  line-height: 1.35;
-  font-weight: 600;
+  font-size: 0.875rem;
+  line-height: 20px;
+  font-weight: 500;
 }
-.card-label p, .export-line { font-size: 0.8125rem; color: var(--on-surface-variant); }
-.export-line { display: flex; align-items: center; gap: 6px; padding: 2px 4px; text-align: start; }
-.export-line .icon { width: 16px; height: 16px; }
-.export-line.is-due { width: 100%; min-height: var(--tap); border-radius: var(--radius-s); color: var(--notice); font-weight: 600; }
-.export-line.is-due:active { background: var(--selected); }
-.export-line.is-due .icon { width: 20px; height: 20px; }
+.card-label p { font-size: 0.75rem; line-height: 16px; color: var(--on-surface-variant); }
+.card-label .is-notice { color: var(--notice); }
+.card-row > .icon-button { position: absolute; top: 0; right: -8px; color: var(--on-surface-variant); }
+.export-line { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; min-height: var(--tap); border-radius: var(--radius-s); color: var(--notice); font-size: 0.8125rem; font-weight: 600; }
+.export-line:active { background: var(--selected); }
+.export-line .icon { width: 20px; height: 20px; }
 
 .list-note { margin-bottom: 16px; font-size: 0.875rem; }
 .list-empty { padding: 18vh 16px; text-align: center; color: var(--on-surface-variant); }
@@ -326,9 +327,11 @@ button.crumb { color: var(--primary); }
   .library-rail { display: none; }
   .bar-menu { display: block; }
   .library-scroller { padding-inline: 16px; }
-  .notebook-grid { gap: 20px 16px; grid-template-columns: repeat(auto-fill, minmax(min(150px, (100% - 16px) / 2), 1fr)); }
+  .notebook-grid { grid-template-columns: repeat(auto-fill, minmax(min(150px, (100% - 24px) / 2), 1fr)); }
   .library-warnings { right: 16px; bottom: calc(104px + var(--safe-bottom)); }
 }
+
+@media (min-width: 840px) and (orientation: landscape) { .library { --columns: 5; } }
 
 /* 對話框的內容。 */
 .color-choices { display: grid; grid-template-columns: repeat(5, 1fr); justify-items: center; gap: 4px; }
@@ -359,3 +362,10 @@ button.crumb { color: var(--primary); }
   font-size: 0.8125rem;
   color: var(--on-surface-variant);
 }
+
+/* 打開與離開筆記的動畫，見 ../transition.js。清單在筆記上面多留一下。 */
+.library.is-ghost { z-index: 9; }
+.notebook-cover { position: fixed; inset: 0; z-index: 10; overflow: hidden; contain: strict; transform-origin: 0 0; pointer-events: none; }
+.opening-layer { position: absolute; inset: 0; z-index: 3; background: #dadada; }
+.opening-page { position: absolute; overflow: hidden; transform-origin: 0 0; background: #fff; }
+.opening-page canvas { position: absolute; top: 0; left: 0; width: 100%; }

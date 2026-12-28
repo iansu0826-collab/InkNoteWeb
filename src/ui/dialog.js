@@ -150,7 +150,7 @@ export function openDialog({ title, body, actions = [], dismissible = true, sign
  * 從 anchor 旁邊打開的選單。沒有選擇時得到 null。
  *
  * @param {Element} anchor
- * @param {({label: string, value: any, kind?: 'danger', checked?: boolean, disabled?: boolean} | null)[]} items
+ * @param {({label: string, note?: string（第二行的小字）, value: any, kind?: 'danger', checked?: boolean, disabled?: boolean} | null)[]} items
  *   null 是分隔線；有 checked 的是單選項目。
  * @returns {Promise<any>}
  */
@@ -184,12 +184,16 @@ export function openMenu(anchor, items, { signal } = {}) {
         mark.setAttribute('aria-hidden', 'true')
         button.append(mark)
       }
-      button.append(element('span', '', item.label))
+      const label = element('span', '', item.label)
+      if (item.note) label.append(element('small', 'menu-note', item.note))
+      button.append(label)
       button.addEventListener('click', () => close(item.value))
       list.append(button)
       if (!button.disabled) buttons.push(button)
     }
     node.append(list)
+    // 編輯畫面的上排固定是淺色，打開的選單與它相同。
+    node.style.colorScheme = getComputedStyle(anchor).colorScheme
 
     node.addEventListener('keydown', (event) => {
       const index = buttons.indexOf(document.activeElement)

@@ -6,14 +6,14 @@ import { PageEraser, prepareErasing } from '../edit/eraser.js';
 import { inDrawingOrder, objectAt, objectBounds, objectScaleLimits } from '../edit/objects.js';
 import { sizeGripOf } from '../edit/placed-part.js';
 import {
-  DRAG_SLOP_MM, MIN_LASSO_MM, LASSO_SPACING_MM, compose, degreesOf, dragSelection, handleAt, lassoSelect, scaleLimits, selectionAngle,
+  DRAG_SLOP_MM, HANDLE_REACH_MM, MIN_LASSO_MM, LASSO_SPACING_MM, compose, dragSelection, handleAt, lassoSelect, mapPoint, scaleLimits, selectionAngle,
   selectionFrame, strokesBounds,
 } from '../edit/selection.js';
 import { ImageCache, decodeSource, paintObjects, releasePdfs } from '../engine/images.js';
 import { outlineBounds, paintStrokes } from '../engine/paint.js';
 import { HoldDetector } from '../recognize/hold.js';
 import { FingerGestures, PALM_CONTACT_MM, canErase, flingDistance, flingSpeed } from './gestures.js';
-import { NO_TILES, ViewState, centerOf, inflate, intersect, reachesPage, union } from './geometry.js';
+import { NO_TILES, ViewState, centerOf, inflate, intersect, pagePixels, reachesPage, union } from './geometry.js';
 import { LiveCanvas } from './live.js';
 import { Overlay } from './overlay.js';
 import { PageLayers, newCanvas } from './pageLayers.js';
@@ -56,8 +56,10 @@ const MAX_STATS = 20;
 const REPEAT_WINDOW = 64;
 /** 文字工具點一下時，筆最多移動幾毫米。 */
 const MAX_TEXT_TAP_MM = 2;
-/** 打字的那一行離畫布上緣（留給設定列）與下緣至少多遠，CSS 像素。 */
-const TYPING_TOP = 72, TYPING_BOTTOM = 24;
+/** 打字的那一行離畫布上下緣至少多遠，CSS 像素。 */
+const TYPING_MARGIN = 24;
+/** 放開之後角度再顯示多久，才來得及點它輸入數字。 */
+const ANGLE_LINGER_MILLIS = 3000;
 /** 結束調整元件的那一下在這個時間與距離內時只是點一下，不留下墨點。 */
 const MAX_TAP_MILLIS = 400, MAX_TAP_TRAVEL_MM = 0.8;
 
@@ -124,6 +126,8 @@ export class PageView {
   #pen = null;
   /** 拖動選取框，可能是筆或手指。 */
   #drag = null;
+  /** 旋轉途中與之後的一小段時間才顯示角度，點一下旋轉把手也會。 */
+  #showsAngle = false;
   #isHolding = false;
   #lastPenUp = -Infinity;
   #eraser;
@@ -148,6 +152,8 @@ export class PageView {
   #motion = null; // 慣性或捲到某一頁的動畫
   #batchDepth = 0;
   #timers = new Map();
+  /** 等待頁面畫好的，見 whenShown。 */
+  #waiters = [];
   #lastChange = '';
 
   constructor(host, engine, callbacks) {
@@ -262,7 +268,7 @@ export class PageView {
   setSelection(selection) {
     const isSame = selection && this.#selection?.pageId === selection.pageId && (selection.objectId ?? null) === this.#selection.objectId && selection.ids.length === this.#selection.ids.size
       && selection.ids.every((id) => this.#selection.ids.has(id));
-    if (!isSame) this.#abandonDrag();
+    if (!isSame) { this.#abandonDrag(); this.#showsAngle = false; }
     const objectId = selection?.objectId ?? null;
     this.#selection = selection && (selection.ids.length || objectId !== null) ? { pageId: selection.pageId, ids: new Set(selection.ids), objectId, bounds: null } : null;
     if (this.#selection) this.#updateSelection(this.#selection.pageId);
@@ -309,7 +315,7 @@ export class PageView {
     this.#stopMotion();
     this.#view.covered = covered * this.#ratio;
     const transform = this.#view.transform.ofPage(index), y = (value) => transform.toScreen({ x: 0, y: value }).y;
-    const lowest = this.#view.viewport.height - (covered + TYPING_BOTTOM) * this.#ratio, highest = TYPING_TOP * this.#ratio;
+    const lowest = this.#view.viewport.height - (covered + TYPING_MARGIN) * this.#ratio, highest = TYPING_MARGIN * this.#ratio;
     const by = y(top) < highest ? highest - y(top) : Math.min(0, Math.max(lowest - y(bottom), highest - y(top)));
     if (by) this.#view.moveBy(0, by);
     this.#schedule();
@@ -348,6 +354,35 @@ export class PageView {
     const transform = this.#view.transform.ofPage(index), { width, height } = this.#view.viewport;
     const from = transform.toPage({ x: 0, y: 0 }), to = transform.toPage({ x: width, y: height });
     return intersect(paperRect(paperOf(this.#entries[index].page)), { left: from.x, top: from.y, right: to.x, bottom: to.y });
+  }
+
+  /** 目前這一頁在視窗裡的 { left, top, width, height }，CSS 像素。還不知道畫布大小時為 null。 */
+  get pageRect() {
+    if (this.#view.isEmpty || !this.#entries.length) return null;
+    const { currentPage: index, shownTransform } = this.#view, { x, y } = shownTransform.ofPage(index), { width, height } = paperOf(this.#entries[index].page);
+    const scale = shownTransform.scale / this.#ratio;
+    return { left: x / this.#ratio + this.#origin.left, top: y / this.#ratio + this.#origin.top, width: width * scale, height: height * scale };
+  }
+
+  /** 看得到的頁面都載入並畫好時完成。 */
+  whenShown() { return new Promise((resolve) => { this.#waiters.push(resolve); this.#schedule(); }); }
+
+  /** 把看得到的圖塊合成一張圖，離開的動畫使用。沒有記憶體時為 null。 */
+  picture() {
+    const { viewport: { width, height }, visiblePages: { first, last }, shownTransform, renderedScale, isEmpty } = this.#view;
+    const canvas = isEmpty ? null : newCanvas(width, height, { alpha: false });
+    if (!canvas) return null;
+    const ctx = canvas.getContext('2d'), k = shownTransform.scale / renderedScale;
+    ctx.fillStyle = DESK_COLOR;
+    ctx.fillRect(0, 0, width, height);
+    for (let index = first; index <= last; index++) {
+      const { x, y } = shownTransform.ofPage(index), page = pagePixels(shownTransform.scale, paperOf(this.#entries[index].page));
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(x, y, page.right, page.bottom);
+      for (const tile of this.#entries[index].layers?.tiles.pictures ?? []) ctx.drawImage(tile.canvas, x + tile.x * k, y + tile.y * k, tile.width * k, tile.height * k);
+    }
+    Object.assign(canvas.style, { width: '100%', height: '100%' });
+    return canvas;
   }
 
   visibleCenter(pageId) { const area = this.visibleArea(pageId); return area && centerOf(area); }
@@ -952,6 +987,7 @@ export class PageView {
     const isFirst = !drag.hasMoved;
     if (isFirst && Math.hypot(p.x - drag.start.x, p.y - drag.start.y) < this.#view.mmToScreen(DRAG_SLOP_MM)) return;
     drag.hasMoved = true;
+    if (isFirst && drag.kind === 'rotate') { this.#clearTimer('angle'); this.#showsAngle = true; }
     const onScreen = dragSelection(drag.frame, drag.handle, drag.start, p, drag.scales, drag.turned);
     const { scale, x, y } = drag.transform;
     // 由頁面換成像素、變換、再換回頁面。倍率與角度不受影響，直接沿用才沒有誤差。
@@ -969,6 +1005,7 @@ export class PageView {
     if (!drag.hasMoved) {
       // 只是點一下時，改選疊在上面的另一張。
       if (drag.handle === 'move' && this.#selection?.objectId != null) this.#selectObjectAt(drag.start);
+      if (drag.handle === 'rotate') this.#lingerAngle();
       return;
     }
     // 外部會先放到新的位置，再收掉預覽，全部完成才重畫。
@@ -976,11 +1013,19 @@ export class PageView {
       this.#call('onSelectionDrag', 'end', drag.pageId, { kind: drag.kind, similarity: drag.similarity });
       this.#showPreview(null);
     });
+    if (drag.kind === 'rotate') this.#lingerAngle();
+  }
+
+  #lingerAngle() {
+    this.#showsAngle = true;
+    this.#later('angle', ANGLE_LINGER_MILLIS, () => { this.#showsAngle = false; });
+    this.#schedule();
   }
 
   #cancelDrag() {
     const drag = this.#drag;
     this.#drag = null;
+    this.#showsAngle = false;
     if (!drag?.hasMoved) return;
     this.#showPreview(null);
     this.#call('onSelectionDrag', 'cancel', drag.pageId, { kind: drag.kind, similarity: drag.similarity });
@@ -993,6 +1038,7 @@ export class PageView {
       this.#view.isLocked = false;
     }
     this.#drag = null;
+    this.#showsAngle = false;
   }
 
   /** 選取的筆跡畫在自己的畫布上，拖動時只移動畫布。 */
@@ -1236,19 +1282,31 @@ export class PageView {
   }
 
   #renderOverlay() {
-    const found = this.#frame(), { similarity } = this.#preview ?? {};
-    let onScreen = null;
-    if (found && similarity) {
-      const { scale, x, y } = found.transform;
-      onScreen = compose(compose({ scale: 1 / scale, radians: 0, dx: -x / scale, dy: -y / scale }, similarity), { scale, radians: 0, dx: x, dy: y });
-    }
+    const found = this.#frame();
     const { position, diameterMm } = this.#eraser;
     this.#overlay.update({
-      frame: found?.frame ?? null, similarity: onScreen, pixelsPerMm: this.#view.mmToScreen(1),
-      degrees: this.#drag?.kind === 'rotate' && similarity ? degreesOf(this.#drag.turned + similarity.radians) : null,
+      frame: found?.frame ?? null, similarity: this.#dragOnScreen(found), pixelsPerMm: this.#view.mmToScreen(1),
       part: this.#partOnScreen(),
       cursor: position && { ...position, radius: this.#view.mmToScreen(diameterMm / 2) },
     });
+  }
+
+  /** 拖曳中的變換，由頁面單位換成像素。沒有在拖曳時為 null。 */
+  #dragOnScreen(found) {
+    const { similarity } = this.#preview ?? {};
+    if (!found || !similarity) return null;
+    const { scale, x, y } = found.transform;
+    return compose(compose({ scale: 1 / scale, radians: 0, dx: -x / scale, dy: -y / scale }, similarity), { scale, radians: 0, dx: x, dy: y });
+  }
+
+  /** 旋轉把手與它伸出來的地方，相對於 host 的 CSS 像素。不顯示角度時為 null。 */
+  #angleOnScreen(toHost) {
+    const found = this.#showsAngle && this.#frame();
+    if (!found) return null;
+    const drag = this.#dragOnScreen(found), place = (p) => { const { x, y } = drag ? mapPoint(drag, p) : p; return { x: toHost(x, this.#offset.left), y: toHost(y, this.#offset.top) }; };
+    return {
+      handle: place(found.frame.rotateHandle), base: place(found.frame.rotateBase), gap: HANDLE_REACH_MM * this.#pixelsPerMm,
+    };
   }
 
   #partOnScreen() {
@@ -1321,6 +1379,10 @@ export class PageView {
     if (this.#view.transform.scale !== this.#view.renderedScale) return false;
     const result = this.#fillVisible(isLate);
     if (result !== 'done') return result === 'late';
+    if (this.#waiters.length) {
+      const { first, last } = this.#view.visiblePages;
+      if (this.#entries.slice(first, last + 1).every((e) => e.strokes && e.layers)) for (const resolve of this.#waiters.splice(0)) resolve();
+    }
     if (isLate()) return true;
     const quiet = this.#lastPenUp + QUIET_MILLIS - performance.now();
     if (quiet > 0) { this.#later('quiet', quiet, () => {}); return false; }
@@ -1480,12 +1542,16 @@ export class PageView {
     if (this.#view.isEmpty) return;
     const outer = this.#preview || this.#drag?.hasMoved ? null : this.#frame()?.frame.outer;
     const toHost = (value, offset) => value / this.#ratio + offset, { left, top } = this.#offset;
+    // 最後一頁的下緣。
+    const last = this.#entries.length - 1, footer = last < 0 ? null : this.#view.shownTransform.bottomOfPage(last);
     const change = {
       zoom: this.zoom, currentPageId: this.currentPageId,
       selectionRect: outer
         ? { left: toHost(outer.left, left), top: toHost(outer.top, top), right: toHost(outer.right, left), bottom: toHost(outer.bottom, top) }
         : null,
       typingAt: this.#typingAt(),
+      angleAt: this.#angleOnScreen(toHost),
+      footerTop: footer !== null && footer < this.#view.viewport.height ? toHost(footer, top) : null,
     };
     const key = JSON.stringify(change);
     if (key === this.#lastChange) return;

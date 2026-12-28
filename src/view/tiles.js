@@ -72,6 +72,16 @@ export class PageTiles {
     this.#old = null;
   }
 
+  /** 目前看到的內容，由下往上：{ canvas, x, y, width, height }，單位是目前比例的像素。 */
+  get pictures() {
+    const { right: width, bottom: height } = this.#pixels(this.scale), old = this.#old, k = old ? this.scale / old.scale : 1;
+    return [
+      ...(this.#base ? [{ canvas: this.#base.canvas, x: 0, y: 0, width, height }] : []),
+      ...(old ? [...old.tiles.values()].map((t) => ({ canvas: t.canvas, x: t.x * k, y: t.y * k, width: t.width * k, height: t.height * k })) : []),
+      ...this.#current.tiles.values(),
+    ];
+  }
+
   releaseBase() {
     for (const holder of [this.#baseJob, this.#base]) if (holder) this.#host.releaseCanvas(holder.canvas);
     this.#baseLayer?.remove();

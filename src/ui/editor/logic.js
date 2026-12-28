@@ -35,6 +35,21 @@ export function selectionBarPosition(anchor, bar, canvas, margin, gap = margin) 
   }
 }
 
+/**
+ * 旋轉角度左上角的位置。放在旋轉把手旁邊，避開把手與外框之間的連線；慣用右手時手在右下方，所以先試左邊與上面。
+ *
+ * @param base 把手從外框的哪裡伸出來。label 與 canvas 是 {width,height}，gap 是與把手中心的距離。
+ */
+export function angleLabelPosition(handle, base, label, gap, canvas) {
+  const beside = [handle.x - gap - label.width, handle.x + gap].map((x) => ({ x, y: handle.y - label.height / 2 }))
+  const aboveBelow = [handle.y - gap - label.height, handle.y + gap].map((y) => ({ x: handle.x - label.width / 2, y }))
+  const places = Math.abs(handle.y - base.y) >= Math.abs(handle.x - base.x) ? beside : aboveBelow
+  const widest = Math.max(canvas.width - label.width, 0)
+  const lowest = Math.max(canvas.height - label.height, 0)
+  return places.find(({ x, y }) => x >= 0 && x <= widest && y >= 0 && y <= lowest)
+    ?? { x: Math.min(Math.max(places[0].x, 0), widest), y: Math.min(Math.max(places[0].y, 0), lowest) }
+}
+
 /** 畫布上與選取有關的介面，同時只顯示一種。 */
 export function selectionOverlay({ tool, count, hasRect, canPaste, hintPending }) {
   // 拖曳途中沒有位置，這時什麼都不顯示，才不會擋住筆跡。

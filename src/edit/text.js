@@ -17,6 +17,12 @@ export const IS_TALL = /[\u2e80-\uffef]|[\ud840-\ud8bf]/;
 /** 一次放在同一行的最小單位：換行、一個中日韓的字連同後面的標點、其他的字連同後面的空白。 */
 const UNITS = /\n|[（《「『【〔〈［｛]*(?:[\ud800-\udbff][\udc00-\udfff]|[\u2e80-\uffef])[，。、；：！？）》」』】〕〉］｝…]*|[^\n\u2e80-\uffef\ud800-\udfff\s]+[^\S\n]*|[^\S\n]+|[^\n]/g;
 
+/** 加減幾點。縮放過的大小可能不是整數，先對齊到整數。 */
+export const steppedSize = (size, points) =>
+  Math.min(Math.max(((points > 0 ? Math.floor(size / 100) : Math.ceil(size / 100)) + points) * 100, MIN_SIZE), MAX_SIZE);
+/** 例如 14 或 17.3。 */
+export const formatTextSize = (size) => String(Math.round(size / 10) / 10);
+
 const isInt = Number.isInteger;
 
 /** 損毀或不認得時丟出錯誤。 */

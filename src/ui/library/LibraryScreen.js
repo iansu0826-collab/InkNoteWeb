@@ -4,6 +4,7 @@ import {
   askColor, askName, askTarget, confirm, confirmForever, explainInstall, explainReadOnly, explainStorage,
 } from './dialogs.js'
 import { h, icon, onLongPress } from './dom.js'
+import { MOTION, play } from '../motion.js'
 import {
   LibrarySnapshot, canReread, dateLabel, exportState, folderColor, folderSummary, missingLabel, newNotebookName, pageLabel, reasonOf,
   searchLibrary, shownNotebooks, storageState, topNotice,
@@ -22,6 +23,10 @@ const BUSY_DELAY_MILLIS = 300
 const ARCHIVE_TYPES = '.inknote,.goodnotes,application/zip,application/octet-stream'
 /** 橫向而且夠寬時側邊欄把清單往右推，其他時候蓋在清單上。 */
 const WIDE = '(min-width: 840px) and (orientation: landscape)'
+/** 換資料夾時從多遠的地方滑入。 */
+const ENTER_SHIFT = 48
+/** 展開後的側邊欄比一排圖示寬多少，與 library.css 相同。 */
+const PUSHED = 330 - 84
 
 /**
  * @param {HTMLElement} host
@@ -34,7 +39,7 @@ const WIDE = '(min-width: 840px) and (orientation: landscape)'
  * @param {object | (() => Promise<object>)} [options.storageStatus] 給函式時，回到畫面會重新查詢。
  * @param [options.engine] 有給才畫第一頁的縮圖，可以是 Promise。
  * @param [options.updates] boot.js 的 inkNoteUpdate。
- * @returns {{destroy(): void}}
+ * @returns 關閉時的 destroy({ keepsNode })，以及打開與離開筆記的動畫要用的 node、opening、whenReady 與 cardOf，見 ../transition.js。
  */
 export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport, storageStatus, engine, updates }) {
   const preferences = loadPreferences()
@@ -55,6 +60,12 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
   let busyTimer = 0
   let queue = Promise.resolve()
   let lastPlace = null
+  let wasPushed = null
+  let endSidebar = () => {}
+  /** 點了縮圖、正要打開的那一本。 */
+  let tapped = null
+  let isListed = () => {}
+  const listed = new Promise((resolve) => { isListed = resolve })
   /** 搜尋途中才有：{ input, texts }。輸入欄位不可重建，否則注音選字會中斷。 */
   let search = null
   const exporting = new Set()
@@ -158,9 +169,10 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
 
   // ---- 操作 ----
 
-  function openNotebook(notebook) {
+  function openNotebook(notebook, isTapped = false) {
     if (isOpening) return
     isOpening = true
+    tapped = isTapped ? notebook.id : null
     // 排隊的期間可能已經刪除了。
     change('筆記無法打開', async () => {
       const found = await store.notebook(notebook.id)
@@ -351,9 +363,9 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
   const DANGER = { kind: 'danger' }
 
   const notebookMenu = (notebook) => [
-    ['匯出…', () => exportNotebook(notebook)],
     ['重新命名…', () => renameNotebook(notebook)],
     ['移動到…', () => moveNotebook(notebook)],
+    ['匯出與分享…', () => exportNotebook(notebook), { note: exportState(notebook, Date.now()).label }],
     ...(notebook.readOnly ? [['為什麼只能看？', () => explainReadOnly(notebook, signal)]] : []),
     ...(canReread(notebook) ? [['重新讀取原檔', () => rereadNotebook(notebook)]] : []),
     null,
@@ -452,8 +464,13 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     const key = hadFocus ? document.activeElement.dataset.key : null
     const isPushed = wide.matches && view.isSidebarOpen
     if (wide.matches) isOverlayOpen = false
+    const wasCovered = root.classList.contains('is-covered') && !sidebar.inert
+    if (wasCovered !== isOverlayOpen || wide.matches) endSidebar()
     root.classList.toggle('is-pushed', isPushed)
-    root.classList.toggle('is-covered', isOverlayOpen)
+    if (isOverlayOpen) root.classList.add('is-covered')
+    const place = { section: view.section, folderId: currentFolderId(), depth: path().length, onlyDue: view.onlyDue }
+    const isSamePlace = lastPlace && ['section', 'folderId', 'onlyDue'].every((key) => lastPlace[key] === place[key])
+    const cards = isSamePlace && !search && wasPushed === isPushed ? cardPlaces() : null
 
     renderRail()
     renderSidebar()
@@ -467,14 +484,60 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     rail.inert = isPushed || isOverlayOpen
     main.inert = isOverlayOpen
 
-    const place = `${view.section}/${currentFolderId()}/${view.onlyDue}`
-    if (snapshot && place !== lastPlace) {
-      if (lastPlace !== null) scroller.scrollTop = 0
+    if (snapshot && !isSamePlace) {
+      if (lastPlace) {
+        scroller.scrollTop = 0
+        // 回到上層時從左邊，其他都從右邊。
+        const isAbove = lastPlace.section === place.section && place.depth < lastPlace.depth
+        play(scroller, [{ opacity: 0, transform: `translateX(${isAbove ? -ENTER_SHIFT : ENTER_SHIFT}px)` }, { opacity: 1, transform: 'none' }], MOTION.MOVE)
+      } else scroller.scrollTop = view.scrollTop
       lastPlace = place
     }
+    if (cards) moveCards(cards)
+    if (wasPushed !== null && wasPushed !== isPushed) pushSidebar(isPushed)
+    if (wasCovered !== isOverlayOpen) coverSidebar(isOverlayOpen)
+    wasPushed = isPushed
     if (hadFocus && !root.contains(document.activeElement)) {
       const same = key && [...root.querySelectorAll('[data-key]')].find((it) => it.dataset.key === key && !it.closest('[inert]'))
       ;(same || scroller).focus({ preventScroll: true })
+    }
+  }
+
+  // ---- 動畫 ----
+
+  /** 立刻排到新的位置，再從原本的位置滑過去。 */
+  function pushSidebar(isPushed) {
+    const shift = isPushed ? -PUSHED : PUSHED
+    play(isPushed ? sidebar : rail, [{ opacity: 0, transform: `translateX(${Math.min(shift, 0)}px)` }, { opacity: 1, transform: 'none' }], MOTION.MOVE)
+    play(main, [{ transform: `translateX(${shift}px)` }, { transform: 'none' }], MOTION.MOVE)
+  }
+
+  /** 收起的途中摸不到側邊欄，下面的清單可以立刻操作。 */
+  function coverSidebar(isOpen) {
+    if (wide.matches) { root.classList.remove('is-covered'); return }
+    const away = [{ transform: 'translateX(calc(-100% - 16px))' }, { transform: 'none' }], dark = [{ opacity: 0 }, { opacity: 1 }]
+    scrim.inert = !isOpen
+    const ends = [
+      play(sidebar, isOpen ? away : away.toReversed(), MOTION.MOVE, () => { if (!isOpen) root.classList.remove('is-covered') }),
+      play(scrim, isOpen ? dark : dark.toReversed(), MOTION.MOVE),
+    ]
+    endSidebar = () => ends.forEach((end) => end())
+  }
+
+  /** 筆記編號 → 在清單裡的位置，捲動不影響。 */
+  function cardPlaces() {
+    const box = list.getBoundingClientRect()
+    return new Map([...list.querySelectorAll('.notebook-card')].map((card) => {
+      const { left, top } = card.getBoundingClientRect()
+      return [card.dataset.id, { card, x: left - box.left, y: top - box.top }]
+    }))
+  }
+
+  /** 排序改變、增加或減少時，留下的項目滑到新的位置。 */
+  function moveCards(before) {
+    for (const [id, { card, x, y }] of cardPlaces()) {
+      const from = before.get(id)
+      if (from && Math.hypot(from.x - x, from.y - y) > 1) play(card, [{ transform: `translate(${from.x - x}px, ${from.y - y}px)` }, { transform: 'none' }], MOTION.MOVE)
     }
   }
 
@@ -605,12 +668,12 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
         )
       }
     })
-    const hasMore = snapshot && view.section !== 'trash'
     bar.replaceChildren(
       h('span', { class: 'bar-menu' }, iconButton('menu', '展開側邊欄', 'bar-menu', toggleSidebar)),
       crumbs,
-      ...(hasMore
-        ? [iconButton('search', '搜尋', 'search', openSearch), iconButton('more', '更多', 'more', (event) => choose(event.currentTarget, moreMenu()), { 'aria-haspopup': 'menu' })]
+      ...(snapshot ? [iconButton('search', '搜尋', 'search', openSearch)] : []),
+      ...(snapshot && view.section !== 'trash'
+        ? [iconButton('more', '更多', 'more', (event) => choose(event.currentTarget, moreMenu()), { 'aria-haspopup': 'menu' })]
         : []),
     )
     // 層數很多時要看得到目前這一層。
@@ -676,12 +739,15 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     const isTrash = view.section === 'trash'
     const menu = isTrash ? trashMenu(notebook) : notebookMenu(notebook)
     const more = moreButton(notebook.name, `more-${notebook.id}`, menu)
+    const { isDue, label } = exportState(notebook, now)
     const detail = isTrash
       ? `${dateLabel(notebook.deletedAt, now)}刪除・${pageLabel(notebook.pageCount)}`
       : `${dateLabel(notebook.modifiedAt, now)}・${pageLabel(notebook.pageCount)}`
+    // 還沒有副本的才說明，其他的在選單裡看得到。
+    const notice = exporting.has(notebook.id) ? '正在匯出…' : isDue && !isTrash ? label : null
     const picture = h('span', { class: 'cover-picture' }, icon('notes'))
     // 最近刪除的不能打開，點一下也是打開選單。
-    const run = () => (isTrash ? choose(more, menu) : openNotebook(notebook))
+    const run = () => (isTrash ? choose(more, menu) : openNotebook(notebook, true))
     const cover = h(
       'button',
       {
@@ -696,32 +762,27 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     thumbnails?.show(picture, notebook)
     return h(
       'li',
-      { class: 'notebook-card' },
+      { class: 'notebook-card', 'data-id': notebook.id },
       cover,
       h('div', { class: 'card-row' },
-        h('div', { class: 'card-label' }, h('h2', { text: notebook.name }), h('p', { text: detail })),
+        h('div', { class: 'card-label' }, h('h2', { text: notebook.name }),
+          h('p', {}, detail, notice && h('span', { class: 'is-notice', text: `・${notice}` }))),
         more),
-      !isTrash && exportLine(notebook, now),
+      view.onlyDue && isDue && exportButton(notebook, label),
     )
   }
 
-  /** 需要匯出時是按鈕，其他只是一行字。 */
-  function exportLine(notebook, now) {
-    const { kind, isDue, label } = exportState(notebook, now)
-    if (exporting.has(notebook.id)) return h('p', { class: 'export-line', text: '正在匯出…' })
-    if (!isDue) {
-      return h('p', { class: 'export-line' }, kind === 'current' && icon('check'), h('span', { text: label }))
-    }
-    return h(
+  /** 只列出需要匯出的筆記時，一按就能匯出。 */
+  const exportButton = (notebook, label) =>
+    h(
       'button',
       {
-        type: 'button', class: 'export-line is-due', 'data-key': `export-${notebook.id}`,
+        type: 'button', class: 'export-line', 'data-key': `export-${notebook.id}`, disabled: exporting.has(notebook.id),
         'aria-label': `匯出「${notebook.name}」，${label}`, on: { click: () => exportNotebook(notebook) },
       },
       icon('export'),
-      h('span', { text: label }),
+      h('span', { text: '匯出…' }),
     )
-  }
 
   function renderList() {
     thumbnails?.reset()
@@ -790,20 +851,42 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     if (busyCount === 0) refresh()
   })
 
+  /** 縮圖在視窗裡的位置，看不到時為 null。 */
+  function cardOf(id) {
+    const card = list.querySelector(`[data-key="notebook-${id}"]`)?.getBoundingClientRect(), seen = scroller.getBoundingClientRect()
+    return card && card.bottom > seen.top && card.top < seen.bottom ? card : null
+  }
+
   host.append(root)
   render()
-  refresh()
+  refresh().finally(isListed)
   refreshStatus()
 
   return {
-    destroy() {
+    node: root,
+    /** 正從縮圖打開 id 時，它的位置與圖；不是從縮圖打開時為 null。 */
+    opening(id) {
+      const card = tapped === id ? cardOf(id) : null
+      return card && { card, pictures: thumbnails?.pictures(id) ?? { card: null, page: null } }
+    },
+    /** 清單與 id 的縮圖都顯示後完成。 */
+    async whenReady(id) {
+      await listed
+      await thumbnails?.whenDrawn(id)
+    },
+    cardOf,
+    destroy({ keepsNode = false } = {}) {
       if (signal.aborted) return
+      // 回來時停在原本的位置。
+      view.scrollTop = scroller.scrollTop
+      saveView(view)
       leaving.abort()
       unsubscribe()
       clearTimeout(busyTimer)
       thumbnails?.destroy()
       hideToast()
-      root.remove()
+      if (keepsNode) progress.hidden = true
+      else root.remove()
     },
   }
 }

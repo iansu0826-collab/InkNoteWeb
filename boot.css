@@ -1,11 +1,11 @@
 /* 啟動畫面與整頁的基本設定。其他樣式沒有載入時也要看得清楚，所以顏色寫在這裡，數值與 base.css 相同。 */
-:root { color-scheme: light dark; background: light-dark(#f7f9fd, #101416); }
+:root { color-scheme: light dark; background: light-dark(#fef7ff, #141218); }
 html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; }
 #app { height: 100%; }
 
 #boot { position: fixed; inset: 0; z-index: 1000; box-sizing: border-box; padding: 24px; display: flex; flex-direction: column;
   align-items: center; justify-content: center; text-align: center; font: 16px/1.6 system-ui, -apple-system, "PingFang TC", sans-serif;
-  background: light-dark(#f7f9fd, #101416); color: light-dark(#191c1f, #e0e3e6); }
+  background: light-dark(#fef7ff, #141218); color: light-dark(#1d1b20, #e6e0e9); }
 html[data-ready] #boot { display: none; }
 #boot #boot-title { margin: 0; font-size: 20px; }
 #boot-failed { max-width: 440px; }

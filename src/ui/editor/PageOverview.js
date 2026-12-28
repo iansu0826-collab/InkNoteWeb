@@ -536,6 +536,7 @@ export function mountOverview(host, { controller, engine, chosen = null, onClose
   window.addEventListener('resize', onResize)
 
   return {
+    node,
     update,
     /** Esc：先取消拖動，再結束選取，最後才關閉。 */
     escape() {

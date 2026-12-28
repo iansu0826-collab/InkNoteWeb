@@ -5,17 +5,22 @@
  * shortcut: 一個欄位只有一種格式，同一框有多種時途中只顯示游標處的，完成後才顯示正確的樣子。要途中就正確，需要自己畫字與游標。
  */
 import { cssColor } from '../../core/pens.js'
-import { BOLD, IS_TALL, ITALIC, MAX_SIZE, MAX_TEXT_LENGTH, MIN_SIZE, SHORT, TALL, TEXT_SCALE, formatAt } from '../../edit/text.js'
+import { BOLD, IS_TALL, ITALIC, MAX_SIZE, MAX_TEXT_LENGTH, MIN_SIZE, SHORT, TALL, TEXT_SCALE, formatAt, formatTextSize, steppedSize } from '../../edit/text.js'
 import { FAMILY } from '../../engine/text.js'
 import { h } from '../library/dom.js'
+import { fadeIn } from '../motion.js'
 import { hexOf } from './color.js'
 import { icon } from './icons.js'
 
-const SIZES = [MIN_SIZE, 800, 1000, 1200, 1400, 1800, 2400, 3600, 4800, 7200, MAX_SIZE]
+/** 常用的字體大小，單位是 pt。 */
+const COMMON_SIZES = [10, 12, 14, 18, 24, 36]
 const ALIGNS = [['left', '靠左'], ['center', '置中'], ['right', '靠右']]
 
-/** onStyle({ format, align }) 在使用者改變格式後呼叫，供下次使用。回傳 { update(state), setColor(argb), destroy() }，狀態改變時要立刻呼叫 update。 */
-export function mountTyping(stage, { controller, onStyle }) {
+/**
+ * 打字途中設定列暫時取代 title（上排的內容），高度相同，畫布才不會移動。colors() 是可以選的顏色。
+ * onStyle({ format, align }) 在使用者改變格式後呼叫，供下次使用。回傳 { update(state), destroy() }，狀態改變時要立刻呼叫 update。
+ */
+export function mountTyping(stage, title, { controller, colors, onStyle }) {
   const listeners = new AbortController()
   const { signal } = listeners
   let shown = null // { key, input, box }
@@ -23,32 +28,49 @@ export function mountTyping(stage, { controller, onStyle }) {
   // ---- 設定列 ----
 
   /** 不可搶走輸入欄位的焦點，否則鍵盤會收起來。 */
-  const button = (name, label, run) => h('button', {
-    type: 'button', class: 'icon-button', 'aria-label': label, title: label, on: { pointerdown: (event) => event.preventDefault(), mousedown: (event) => event.preventDefault(), click: run },
-  }, icon(name))
+  const keepsFocus = { pointerdown: (event) => event.preventDefault(), mousedown: (event) => event.preventDefault() }
+  const button = (label, run, className, ...content) => h('button', { type: 'button', class: className, 'aria-label': label, title: label, on: { ...keepsFocus, click: run } }, ...content)
+  const iconButton = (name, label, run) => button(label, run, 'icon-button', icon(name))
   const selected = () => (shown ? [shown.input.selectionStart, shown.input.selectionEnd] : [])
   function change(next) {
     controller.setTextFormat(next, ...selected())
     onStyle(controller.state.textStyle)
   }
-  const setColor = (argb) => change(([points, style]) => [points, style, argb])
-  const resize = (find) => { const size = find(controller.state.textStyle.format[0]); if (size) change(([, style, argb]) => [size, style, argb]) }
-  const smaller = button('minus', '縮小文字', () => resize((now) => SIZES.findLast((it) => it < now)))
-  const larger = button('plus', '放大文字', () => resize((now) => SIZES.find((it) => it > now)))
-  const size = h('output', { class: 'text-size', 'aria-label': '文字大小' })
-  const toggle = (name, label, bit) => button(name, label, () => {
+  const resize = (sizeOf) => change(([points, style, argb]) => [sizeOf(points), style, argb])
+  const smaller = button('縮小一點', () => resize((now) => steppedSize(now, -1)), 'icon-button text-step', '−')
+  const larger = button('放大一點', () => resize((now) => steppedSize(now, 1)), 'icon-button text-step', '＋')
+  const size = button('文字大小', () => { sizes.hidden = !sizes.hidden; sizes.style.left = `${size.getBoundingClientRect().left - bar.getBoundingClientRect().left}px` }, 'button is-plain text-size')
+  const sizeChips = COMMON_SIZES.map((points) => button(`${points} pt`, () => { sizes.hidden = true; resize(() => points * 100) }, 'chip', String(points)))
+  const sizes = h('div', { class: 'text-sizes chips', role: 'group', 'aria-label': '常用大小' }, ...sizeChips)
+  sizes.hidden = true
+  document.addEventListener('pointerdown', ({ target }) => { if (!sizes.contains(target) && !size.contains(target)) sizes.hidden = true }, { capture: true, signal })
+  const toggle = (name, label, bit) => iconButton(name, label, () => {
     const isOn = controller.state.textStyle.format[1] & bit
     change(([points, style, argb]) => [points, isOn ? style & ~bit : style | bit, argb])
   })
   const bold = toggle('bold', '粗體', BOLD), italic = toggle('italic', '斜體', ITALIC)
-  const color = h('input', { type: 'color', class: 'text-color', 'aria-label': '文字顏色' })
-  color.addEventListener('change', () => { setColor(Number(`0xff${color.value.slice(1)}`) | 0); shown?.input.focus({ preventScroll: true }) })
-  const aligns = ALIGNS.map(([value, label]) => [value, button(`align-${value}`, label, () => { controller.setTextAlign(value); onStyle(controller.state.textStyle) })])
-  const done = h('button', { type: 'button', class: 'button is-plain', text: '完成', on: { click: () => controller.finishTyping() } })
-  const bar = h('div', { class: 'floating-bar editor-typing-bar', role: 'toolbar', 'aria-label': '文字格式' },
-    h('div', { class: 'floating-items' }, smaller, size, larger, color, bold, italic, ...aligns.map(([, it]) => it)), done)
+  const colorButtons = h('div', { class: 'editor-slots', role: 'group', 'aria-label': '文字顏色' })
+  let shownColors = ''
+  function showColors(current) {
+    // 黑色一直都有，常用顏色可能全部換掉了。
+    const all = [...new Set([...colors(), 0xff000000 | 0])]
+    if (shownColors !== String(all)) {
+      shownColors = String(all)
+      colorButtons.replaceChildren(...all.map((argb) => {
+        const dot = h('span', { class: 'color-dot' })
+        dot.style.background = cssColor(argb)
+        return button(`顏色 ${hexOf(argb)}`, () => change(([points, style]) => [points, style, argb]), 'color-slot', dot)
+      }))
+    }
+    all.forEach((argb, i) => colorButtons.children[i].setAttribute('aria-pressed', String(argb === current)))
+  }
+  const aligns = ALIGNS.map(([value, label]) => [value, iconButton(`align-${value}`, label, () => { controller.setTextAlign(value); onStyle(controller.state.textStyle) })])
+  const divider = () => h('span', { class: 'text-divider', 'aria-hidden': 'true' })
+  const bar = h('div', { class: 'editor-typing-bar', role: 'toolbar', 'aria-label': '文字格式' },
+    h('div', { class: 'typing-items' }, smaller, size, larger, divider(), bold, italic, divider(), colorButtons, divider(), ...aligns.map(([, it]) => it)),
+    h('button', { type: 'button', class: 'button is-plain', text: '完成', on: { click: () => controller.finishTyping() } }), sizes)
   bar.hidden = true
-  stage.append(bar)
+  title.after(bar)
 
   // ---- 文字框 ----
 
@@ -95,19 +117,24 @@ export function mountTyping(stage, { controller, onStyle }) {
     input.setSelectionRange(caret, caret)
   }
 
-  function update({ tool, typing, typingAt, textStyle, readOnly }) {
-    bar.hidden = readOnly || tool !== 'text'
+  function update({ typing, typingAt, textStyle }) {
+    if (bar.hidden === Boolean(typing)) {
+      bar.hidden = !typing
+      title.hidden = !bar.hidden
+      sizes.hidden = true
+      fadeIn(typing ? bar : title)
+    }
+    if (shown && shown.key !== typing?.key) { shown.box.remove(); shown = null }
+    if (!typing) return
     const [points, style, argb] = textStyle.format
-    size.textContent = `${points / 100}`
+    size.textContent = `${formatTextSize(points)} pt`
+    COMMON_SIZES.forEach((it, i) => sizeChips[i].setAttribute('aria-pressed', String(it * 100 === points)))
     smaller.disabled = points <= MIN_SIZE
     larger.disabled = points >= MAX_SIZE
     bold.setAttribute('aria-pressed', String(Boolean(style & BOLD)))
     italic.setAttribute('aria-pressed', String(Boolean(style & ITALIC)))
-    if (color.value !== hexOf(argb)) color.value = hexOf(argb)
+    showColors(argb)
     for (const [value, it] of aligns) it.setAttribute('aria-pressed', String(value === textStyle.align))
-    done.hidden = !typing
-    if (shown && shown.key !== typing?.key) { shown.box.remove(); shown = null }
-    if (!typing) return
     const isNew = !shown
     if (isNew) open(typing)
     const { input, box } = shown, { content, width, caret } = typing
@@ -138,5 +165,5 @@ export function mountTyping(stage, { controller, onStyle }) {
   }
   window.visualViewport?.addEventListener('resize', reveal, { signal })
 
-  return { update, setColor, destroy() { listeners.abort(); shown?.box.remove(); bar.remove() } }
+  return { update, destroy() { listeners.abort(); shown?.box.remove(); bar.remove() } }
 }

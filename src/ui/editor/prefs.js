@@ -34,6 +34,12 @@ export const HIGHLIGHTER_WIDTHS_MM = [3, 5, 8]
 export const OPACITY_RANGE = [10, 100]
 export const withOpacity = (color, percent) => (color & 0xffffff) | (Math.round((percent / 100) * 255) << 24)
 export const opacityOf = (color) => Math.round(((color >>> 24) * 100) / 255)
+/** 畫在白紙上看起來的顏色，不透明。不透明的顏色不變。 */
+export function onPaper(color) {
+  const alpha = (color >>> 24) / 255
+  const mixed = [16, 8, 0].map((shift) => Math.round(255 - (255 - ((color >> shift) & 0xff)) * alpha) << shift)
+  return (0xff << 24) | mixed[0] | mixed[1] | mixed[2]
+}
 const HIGHLIGHTER_SLOT_COLORS = [
   0xffdc00, 0x3cdc3c, 0xff46a0, 0x28a0ff, 0xff8c00, 0xa050ff, 0x00d2d2, 0xff3c3c, 0xb4e600, 0xb4783c, 0x5a6eff, 0x969696,
 ].map((color) => withOpacity(color, 45))
@@ -159,13 +165,6 @@ export function adjustSlot(prefs, key, index, part) {
   const name = `${key === 'pen' ? '' : 'highlighter'}${'color' in part ? 'Colors' : 'Widths'}`.replace(/^./, (letter) => letter.toLowerCase())
   const [value] = Object.values(part)
   return { ...prefs, [key]: { ...prefs[key], ...part }, [name]: prefs[name].map((it, i) => (i === index ? value : it)) }
-}
-
-/** 一排放不下時分成兩排。以筆與螢光筆中較多的計算，換工具時畫布才不會跳動。 */
-export function needsTwoRows(width, { colorCount, highlighterColorCount, widthCount, highlighterWidths }) {
-  const slots = Math.max(colorCount, highlighterColorCount) + Math.max(widthCount, highlighterWidths.length)
-  // 十個按鈕、四條分隔線、格子，以及左右各留給名稱與四個按鈕的寬度。
-  return width < 10 * 44 + 4 * 13 + slots * 40 + 2 * 190
 }
 
 /** 橡皮擦目前的工具名稱。 */

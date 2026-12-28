@@ -56,6 +56,8 @@ export function loadView(storage = session) {
     isSidebarOpen: saved.isSidebarOpen === true,
     expanded: new Set(idsIn(saved.expanded)),
     onlyDue: saved.onlyDue === true,
+    /** 離開清單時捲到哪裡。 */
+    scrollTop: Number.isFinite(saved.scrollTop) ? saved.scrollTop : 0,
   }
 }
 

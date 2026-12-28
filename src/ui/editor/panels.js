@@ -1,11 +1,11 @@
-/** 工具列與操作列打開的面板：筆、橡皮擦、常用色與常用粗細、選取筆跡的樣式。 */
+/** 工具列與操作列打開的面板：筆、橡皮擦、常用色與常用粗細、選取的筆跡。 */
 import { brushSettings, CURRENT_PEN, cssColor, LINES, penFor, settingsFor } from '../../core/pens.js'
 import { h } from '../library/dom.js'
 import { argbOf, discPosition, hexOf, MAX_LIGHTNESS, pickAt, pickedOf } from './color.js'
 import { svg } from './icons.js'
 import {
   COLOR_COUNT_RANGE, COMMON_COLORS, COMMON_WIDTHS_MM, ERASER_RANGE_MM, formatMm, formatPressure, HIGHLIGHTER_COLORS, HIGHLIGHTER_WIDTH_RANGE_MM,
-  HIGHLIGHTER_WIDTHS_MM, micrometers, opacityOf, OPACITY_RANGE, PRESSURE_RANGE, previewScale, snapEraser, snapHighlighterWidth,
+  HIGHLIGHTER_WIDTHS_MM, micrometers, onPaper, opacityOf, OPACITY_RANGE, PRESSURE_RANGE, previewScale, snapEraser, snapHighlighterWidth,
   snapOpacity, snapPressure, snapWidth, WIDTH_COUNT_RANGE, WIDTH_RANGE_MM, withOpacity,
 } from './prefs.js'
 
@@ -41,6 +41,8 @@ export function openPanel(root, anchor, label, content, onClose) {
   }, { signal })
   // 轉向或調整分割畫面後位置就不對了。
   window.addEventListener('resize', () => close(), { signal })
+  // 上排的按鈕是淺色、下排是深色，打開的面板與它相同。
+  node.style.colorScheme = getComputedStyle(anchor).colorScheme
   root.append(node)
   anchor.setAttribute('aria-expanded', 'true')
   place(node, anchor.getBoundingClientRect(), root.getBoundingClientRect())
@@ -86,7 +88,7 @@ function widthChips(onPick, widths = COMMON_WIDTHS_MM) {
 function swatches(colors, onPick) {
   const buttons = colors.map((color) => {
     const dot = h('span', { class: 'swatch' })
-    dot.style.background = cssColor(color)
+    dot.style.background = cssColor(onPaper(color))
     return h('button', {
       type: 'button', class: 'swatch-button', 'aria-label': `顏色 ${hexOf(color)}`, on: { click: () => onPick(color) },
     }, dot)
@@ -302,9 +304,9 @@ export function toolbarSettings(prefs, onChange) {
   scribble.checked = prefs.scribble
   scribble.addEventListener('change', () => onChange({ scribble: scribble.checked }))
   return h('div', { class: 'text-dialog' },
-    row('常用色', 'colorCount', COLOR_COUNT_RANGE), row('螢光筆常用色', 'highlighterColorCount', COLOR_COUNT_RANGE),
-    row('常用粗細', 'widthCount', WIDTH_COUNT_RANGE),
-    h('p', { text: '減少時只會隱藏，加回來仍是原本的設定。放不下時，工具列可以左右滑動。' }),
+    row('顏色快捷位', 'colorCount', COLOR_COUNT_RANGE), row('螢光筆顏色快捷位', 'highlighterColorCount', COLOR_COUNT_RANGE),
+    row('粗細快捷位', 'widthCount', WIDTH_COUNT_RANGE),
+    h('p', { text: '減少時只會隱藏，之後加回來仍是原本的設定。放不下時，工具列可以左右滑動。' }),
     h('label', { class: 'choice' }, scribble, h('span', { text: '來回塗掉筆跡：用筆在字上來回畫幾次，提筆後就刪除' })),
     h('p', { class: 'dialog-note', text: '塗錯時按一次「復原」，原本的字和剛畫的線都會回來。' }))
 }
@@ -375,29 +377,16 @@ export function eraserPanel({ eraserMode, eraserMm }, onChange) {
     size)
 }
 
-/** 選取的筆跡的顏色與粗細。不一致時 style 的項目是 null。penColors 是工具列的常用色。選取的全部是螢光筆時，只換成螢光筆的顏色與粗細。 */
-export function stylePanel(style, penColors, onChange, isHighlighter = false) {
-  let current = style
-  const change = (part) => {
-    current = { ...current, ...part }
-    update()
-    onChange(part)
-  }
-  const colorLabel = heading('')
-  const colors = swatches([...new Set([...(isHighlighter ? HIGHLIGHTER_COLORS : COMMON_COLORS), ...penColors])], (color) => change({ color }))
-  const widthLabel = heading('')
-  const widths = widthChips((mm) => change({ widthMicrometers: micrometers(mm) }), isHighlighter ? HIGHLIGHTER_WIDTHS_MM : undefined)
-  const lines = lineChips((line) => change({ line }))
-  function update() {
-    colorLabel.textContent = current.color === null ? '顏色（目前不一致）' : '顏色'
-    colors.update(current.color)
-    // 縮放過的筆跡，粗細可能不是下面的任何一個。
-    widthLabel.textContent = current.widthMicrometers === null
-      ? '粗細（目前不一致）'
-      : `粗細 ${formatMm(current.widthMicrometers / 1000)} 毫米`
-    widths.update(current.widthMicrometers)
-    lines.update(current.line)
-  }
-  update()
-  return h('div', { class: 'panel-content' }, colorLabel, colors.node, widthLabel, widths.node, ...(isHighlighter ? [] : [heading('線型'), lines.node]))
+// 選取的筆跡。點一下就換並關閉；不一致時 current 是 null。
+const choicePanel = (title, choices, current) => {
+  choices.update(current)
+  return h('div', { class: 'panel-content' }, heading(title), choices.node)
 }
+
+export const selectionColorPanel = (current, colors, onPick) => choicePanel(current === null ? '顏色（目前不一致）' : '顏色', swatches(colors, onPick), current)
+
+/** 縮放過的筆跡，粗細可能不是 widths 的任何一個。單位是 0.001 毫米。 */
+export const selectionWidthPanel = (current, widths, onPick) => choicePanel(
+  current === null ? '粗細（目前不一致）' : `粗細 ${formatMm(current / 1000)} 毫米`, widthChips((mm) => onPick(micrometers(mm)), widths.map((it) => it / 1000)), current)
+
+export const selectionLinePanel = (current, onPick) => choicePanel(current === null ? '線型（目前不一致）' : '線型', lineChips(onPick), current)
