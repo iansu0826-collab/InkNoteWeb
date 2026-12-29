@@ -386,11 +386,11 @@ export function mountEditor(host, { controller, onBack, engine }) {
 
   async function showInputReport() {
     const source = `版本 ${document.documentElement.dataset.version}　${isStandalone() ? '從主畫面打開' : '從瀏覽器打開'}`
-    const report = inputReport(controller.inputStats(), `${source}\n${navigator.userAgent}　${screen.width}×${screen.height}　${devicePixelRatio}x`)
+    const report = inputReport(controller.inputStats(), `${source}\n${navigator.userAgent}　${screen.width}×${screen.height}　${devicePixelRatio}x`, controller.fingerStats())
     const answer = await openDialog({
       title: '書寫診斷',
       body: h('div', {},
-        h('p', { text: '最近幾筆的輸入情況，只有數字，不含筆記內容。' }),
+        h('p', { text: '最近幾筆與幾次手指操作的情況，只有數字，不含筆記內容。' }),
         h('pre', { class: 'input-report', tabindex: 0, text: report })),
       actions: [{ label: '關閉' }, { label: '複製', kind: 'primary', value: 'copy' }],
     })

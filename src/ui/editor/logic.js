@@ -155,9 +155,19 @@ export function deleteMessage(pageCount, strokeCount, imageCount = 0) {
   return `${content}刪除後可以按「復原」放回來，但離開這本筆記後就無法救回。`
 }
 
+const FINGER_RESULTS = { none: '沒有反應', scroll: '捲動', zoom: '縮放', press: '長按', drag: '拖動選取框' }
+const FINGER_REASONS = {
+  pen: '正在用筆', careful: '筆或手在附近，滑得不夠遠', palm: '面積像手掌', near: '靠近手掌', resize: '畫面改變大小',
+  stale: '手指離開的消息遺失', background: '進入背景', cancel: '系統取消',
+}
+
 /** 試寫的人複製後傳回來的文字。只有數字，沒有筆記內容。 */
-export function inputReport(stats, environment) {
+export function inputReport(stats, environment, fingers = []) {
   const lines = stats.map((s, i) =>
     `${i + 1}. ${s.hadTouch ? '手靠著' : '懸空'}　${s.pointsPerSecond} 點/秒　${s.points} 點　${s.millis} 毫秒　密集 ${s.coalescedPerEvent}　預測 ${s.predictedPerEvent}　修正時間 ${s.fixedTimes} 次　重複 ${s.repeated} 點`)
-  return [`InkNote 書寫診斷`, environment, ...(lines.length ? lines : ['還沒有寫過字'])].join('\n')
+  const touches = fingers.map((f, i) => [
+    `${i + 1}. ${f.isDone ? `${f.ago} 秒前` : '還沒結束'}`, `${f.fingers} 指`, FINGER_RESULTS[f.result] + (f.reason ? `（${FINGER_REASONS[f.reason]}）` : ''),
+    `移動 ${f.travel} 毫米`, `${f.millis} 毫秒`, `接觸 ${f.size} 毫米`, `時鐘差 ${f.clockLag}`, f.penQuiet === null ? '沒有用過筆' : `離用筆 ${f.penQuiet} 毫秒`,
+  ].join('　'))
+  return ['InkNote 書寫診斷', environment, ...(lines.length ? lines : ['還沒有寫過字']), '手指', ...(touches.length ? touches : ['還沒有用過手指'])].join('\n')
 }

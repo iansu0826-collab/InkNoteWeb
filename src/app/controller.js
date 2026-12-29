@@ -1154,6 +1154,7 @@ class Controller extends EventTarget {
 
   /** 最近幾筆的輸入品質，只有數字。 */
   inputStats() { return this.#view?.inputStats() ?? []; }
+  fingerStats() { return this.#view?.fingerStats() ?? []; }
 
   /** 在 100% 與整頁之間切換。 */
   toggleZoom() { this.#view?.toggleZoom(); }
