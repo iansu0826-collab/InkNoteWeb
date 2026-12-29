@@ -9,15 +9,14 @@ const distance = (a, b) => { const other = channels(b); return channels(a).reduc
 const farthest = (colors, from) => colors.reduce((a, b) => (distance(b, from) > distance(a, from) ? b : a))
 
 /**
- * 正中央看起來是什麼顏色。data 是邊長 size（奇數，至少 9）的 RGBA。
+ * (x, y) 看起來是什麼顏色，省略時是正中央，永遠不透明。data 是 RGBA，超出邊緣的用最近的像素。
  * 線條的邊緣是線與紙的混合，直接取用會變淡，所以找出離背景最遠的顏色，再看中心比較像線還是背景。
  */
-export function sampleColor(data, size) {
-  const middle = (size - 1) / 2
-  const at = (x, y) => { const i = (y * size + x) * 4; return (0xff << 24) | (data[i] << 16) | (data[i + 1] << 8) | data[i + 2] }
+export function sampleColor(data, width, height = width, x = (width - 1) / 2, y = (height - 1) / 2) {
+  const at = (i0, j0) => { const i = (Math.min(Math.max(j0, 0), height - 1) * width + Math.min(Math.max(i0, 0), width - 1)) * 4; return (0xff << 24) | (data[i] << 16) | (data[i + 1] << 8) | data[i + 2] }
   const around = (reach) => Array.from({ length: (2 * reach + 1) ** 2 }, (_, i) =>
-    at(middle - reach + (i % (2 * reach + 1)), middle - reach + Math.floor(i / (2 * reach + 1))))
-  const center = at(middle, middle), own = channels(center)
+    at(x - reach + (i % (2 * reach + 1)), y - reach + Math.floor(i / (2 * reach + 1))))
+  const center = at(x, y), own = channels(center)
   if (around(1).every((near) => channels(near).every((v, i) => Math.abs(v - own[i]) <= SAME_COLOR))) return center
   const counts = new Map()
   for (const color of around(4)) counts.set(color, (counts.get(color) ?? 0) + 1)

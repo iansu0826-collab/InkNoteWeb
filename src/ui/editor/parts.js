@@ -1,43 +1,50 @@
-/** 插入電路符號的對話框。 */
+/** 「插入電路符號」的面板（PartPanel.kt）。 */
 import { PlacedPart } from '../../edit/placed-part.js'
-import { PART_CATEGORIES, hasInputChoice } from '../../recognize/parts.js'
-import { symbolLabel } from '../../recognize/symbols.js'
-import { openDialog } from '../dialog.js'
+import { INPUT_CHOICES, PART_CATEGORIES, directionLabel, directions, hasInputChoice } from '../../recognize/parts.js'
+import { symbolName } from '../../recognize/symbols.js'
 import { h } from '../library/dom.js'
-import { linesThumbnail } from './icons.js'
+import { extentOf, linesThumbnail } from './icons.js'
 
-/** 回傳選了哪一種（見 edit/placed-part.js 的 part），取消時為 null。 */
-export async function askPart() {
-  let quarterTurns = 0
-  let isMirrored = false
-  const inputs = h('select', { 'aria-label': '邏輯閘的輸入數' }, ...[2, 3, 4, 5].map((n) => h('option', { value: String(n), text: `${n} 個輸入` })))
-  const partOf = (symbol) => ({ symbol, inputs: Number(inputs.value), quarterTurns, isMirrored })
-  const chosen = new AbortController()
-  let part = null
-  const list = h('div', { class: 'part-list' })
-  function show() {
-    list.replaceChildren(...PART_CATEGORIES.flatMap(([label, symbols]) => [
-      h('h3', { class: 'panel-heading', text: label }),
-      h('div', { class: 'part-grid' }, ...symbols.map((symbol) => h('button', {
-        type: 'button', class: 'suggestion', on: { click: () => { part = partOf(symbol); chosen.abort() } },
-      }, linesThumbnail(PlacedPart.standard(partOf(symbol), { x: 0, y: 0 }).lines, 64, 48), h('span', { text: symbolLabel(symbol, hasInputChoice(symbol) ? Number(inputs.value) : undefined) })))),
-    ]))
-  }
-  inputs.addEventListener('change', show)
-  const mirror = h('button', { type: 'button', class: 'button', text: '鏡射', 'aria-pressed': 'false', on: { click: () => {
-    isMirrored = !isMirrored
-    mirror.setAttribute('aria-pressed', String(isMirrored))
+/** 旋轉的四個方向排在一起，放得下時鏡射的接在同一列。 */
+const DIRECTIONS_PER_GROUP = 4
+
+/** 各本筆記共用，才會記得上次選的分類；重開 App 後從頭開始。 */
+let category = 0
+let inputs = INPUT_CHOICES[0]
+
+/** onInsert 收到選的元件與方向（見 edit/placed-part.js 的 part）。 */
+export function partPanel(onInsert) {
+  const content = h('div', { class: 'part-panel' })
+  const chip = (text, isOn, run) => h('button', { type: 'button', class: 'chip', 'aria-pressed': String(isOn), text, on: { click: run } })
+  /** 換了之後整個重建，焦點要留在同一個按鈕。 */
+  function choose(change) {
+    const index = [...content.querySelectorAll('.chip')].indexOf(document.activeElement)
+    change()
     show()
-  } } })
+    content.querySelectorAll('.chip')[index]?.focus({ preventScroll: true })
+  }
+  function show() {
+    const [, symbols] = PART_CATEGORIES[category]
+    content.replaceChildren(
+      h('div', { class: 'part-chips', role: 'group', 'aria-label': '分類' },
+        ...PART_CATEGORIES.map(([label], i) => chip(label, i === category, () => choose(() => { category = i })))),
+      ...(symbols.some(hasInputChoice) ? [h('div', { class: 'part-chips', role: 'group', 'aria-label': '輸入數' },
+        h('span', { class: 'panel-heading', text: '輸入數' }), ...INPUT_CHOICES.map((n) => chip(String(n), n === inputs, () => choose(() => { inputs = n }))))] : []),
+      ...symbols.map((symbol) => symbolParts(symbol, onInsert)))
+  }
   show()
-  await openDialog({
-    title: '插入電路符號',
-    body: h('div', { class: 'text-dialog' },
-      h('div', { class: 'text-row' },
-        h('button', { type: 'button', class: 'button', text: '轉 90 度', on: { click: () => { quarterTurns = (quarterTurns + 1) % 4; show() } } }), mirror, inputs),
-      list),
-    actions: [{ label: '取消' }],
-    signal: chosen.signal,
-  })
-  return part
+  return content
+}
+
+/** 一種元件的名稱與每一個方向。 */
+function symbolParts(symbol, onInsert) {
+  const parts = directions(symbol, inputs).map((part) => ({ part, lines: PlacedPart.standard(part, { x: 0, y: 0 }).lines }))
+  // 各方向用相同的比例，直的才不會比橫的大。
+  const extent = Math.max(...parts.map(({ lines }) => extentOf(lines)))
+  const groups = Array.from({ length: Math.ceil(parts.length / DIRECTIONS_PER_GROUP) }, (_, i) => parts.slice(i * DIRECTIONS_PER_GROUP, (i + 1) * DIRECTIONS_PER_GROUP))
+  return h('div', {},
+    h('h3', { class: 'panel-heading', text: symbolName(symbol) }),
+    h('div', { class: 'part-directions' }, ...groups.map((group) => h('div', { class: 'part-group' }, ...group.map(({ part, lines }) =>
+      h('button', { type: 'button', class: 'part-button', 'aria-label': `${symbolName(symbol)} ${directionLabel(part)}`, on: { click: () => onInsert(part) } },
+        linesThumbnail(lines, 50, 50, extent)))))))
 }

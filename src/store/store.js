@@ -84,7 +84,8 @@ class Store {
     });
   }
 
-  async createNotebook({ name, folderId = null }) {
+  /** paper 是第一頁的紙張，省略時是 A4。 */
+  async createNotebook({ name, folderId = null, paper = null }) {
     const cleaned = cleanName(name);
     const uid = crypto.randomUUID();
     const time = this.#now();
@@ -104,7 +105,7 @@ class Store {
         modifiedAt: time,
       });
       table('notebooks').put(notebook);
-      table('pages').put(pageRow({ id: id + 1, createdAt: time, style: 'blank' }, id, 0));
+      table('pages').put(pageRow({ id: id + 1, createdAt: time, style: 'blank', paper }, id, 0));
       return notebook;
     });
   }
@@ -134,19 +135,101 @@ class Store {
     });
   }
 
+  /** 一次移動筆記與資料夾。已經不在的略過，資料夾不可移進自己底下。folderId 是 null 時移到最上層。 */
+  moveItems({ notebookIds = [], folderIds = [], folderId }) {
+    return this.#write(['notebooks', 'folders'], null, async (table) => {
+      const [notebooks, all] = await Promise.all([
+        Promise.all(notebookIds.map((id) => result(table('notebooks').get(id)))),
+        result(table('folders').getAll()),
+      ]);
+      const folders = new Map(all.map((it) => [it.id, it]));
+      checkTarget(folders, new Set(folderIds), folderId);
+      notebooks.filter(Boolean).forEach((it) => table('notebooks').put({ ...it, folderId }));
+      folderIds.filter((id) => folders.has(id)).forEach((id) => table('folders').put({ ...folders.get(id), parentId: folderId }));
+    });
+  }
+
+  /** 只是整理用的標記，不算改變內容，也不寫進單本的檔案。 */
+  setFavorite(ids, isFavorite) {
+    return this.#write(['notebooks'], null, async (table) => {
+      const found = await Promise.all(ids.map((id) => result(table('notebooks').get(id))));
+      found.filter(Boolean).forEach((notebook) => table('notebooks').put({ ...notebook, isFavorite }));
+    });
+  }
+
+  /** 記下打開的時間，「最近打開」依它排列。 */
+  markOpened(id) {
+    const lastOpenedAt = this.#now();
+    return this.#updateNotebook(id, (notebook) => ({ ...notebook, lastOpenedAt }));
+  }
+
+  /** 書籤，與最愛一樣不算改變內容。已經不在的頁面略過。 */
+  setBookmarked(notebookId, pageIds, isBookmarked) {
+    return this.#write(['pages'], notebookId, async (table) => {
+      const pages = await Promise.all(pageIds.map((id) => result(table('pages').get(id))));
+      pages.filter((page) => page?.notebookId === notebookId).forEach(({ isBookmarked: _, ...page }) => table('pages').put({ ...page, ...(isBookmarked && { isBookmarked }) }));
+    });
+  }
+
   /** 移到最近刪除，內容都還在。 */
   async trashNotebook(id) {
     const deletedAt = this.#now();
     return this.#updateNotebook(id, (notebook) => ({ ...notebook, deletedAt }));
   }
 
+  /**
+   * 一次刪除筆記與資料夾：筆記移到最近刪除，資料夾不保留。
+   *
+   * withContents 時連同子資料夾與裡面的筆記，否則裡面的移到上一層。筆記（包含原本就在最近刪除的）都改成屬於還在的上一層，
+   * 之後放回時才有地方。回傳這次移到最近刪除的筆記編號，不含原本就在那裡的。
+   */
+  removeItems({ notebookIds = [], folderIds = [], withContents = false }) {
+    const deletedAt = this.#now();
+    // 重試時資料夾可能已經刪除，所以要記得上一次選到哪些。
+    const chosen = new Set(notebookIds);
+    return this.#write(['notebooks', 'folders'], null, async (table) => {
+      const [notebooks, all] = await Promise.all(['notebooks', 'folders'].map((name) => result(table(name).getAll())));
+      const folders = new Map(all.map((it) => [it.id, it]));
+      const removed = new Set(folderIds.filter((id) => folders.has(id)));
+      // 走訪途中加入的也會走到，所以包含所有層。
+      if (withContents) for (const id of removed) all.filter((it) => it.parentId === id).forEach((it) => removed.add(it.id));
+      const remaining = (folderId) => {
+        const seen = new Set();
+        while (removed.has(folderId) && !seen.has(folderId)) {
+          seen.add(folderId);
+          folderId = folders.get(folderId).parentId;
+        }
+        return removed.has(folderId) ? null : folderId;
+      };
+      const trashed = [];
+      for (const it of notebooks) {
+        const isInside = removed.has(it.folderId);
+        if (isInside && withContents && it.deletedAt === null) chosen.add(it.id);
+        const isTrashed = chosen.has(it.id) && it.deletedAt === null;
+        if (isTrashed || (chosen.has(it.id) && it.deletedAt === deletedAt)) trashed.push(it.id);
+        if (isInside || isTrashed) table('notebooks').put({ ...it, folderId: remaining(it.folderId), ...(isTrashed && { deletedAt }) });
+      }
+      all.filter((it) => removed.has(it.parentId) && !removed.has(it.id)).forEach((it) => table('folders').put({ ...it, parentId: remaining(it.parentId) }));
+      removed.forEach((id) => table('folders').delete(id));
+      return trashed;
+    });
+  }
+
   /** 原本的資料夾已經不在時，放回最上層。 */
   restoreNotebook(id) {
-    return this.#updateNotebook(id, (notebook, folders) => ({
-      ...notebook,
-      folderId: folders.has(notebook.folderId) ? notebook.folderId : null,
-      deletedAt: null,
-    }));
+    return this.#updateNotebook(id, restored);
+  }
+
+  /** 已經不在的略過。 */
+  restoreNotebooks(ids) {
+    return this.#write(['notebooks', 'folders'], null, async (table) => {
+      const [found, folderIds] = await Promise.all([
+        Promise.all(ids.map((id) => result(table('notebooks').get(id)))),
+        result(table('folders').getAllKeys()),
+      ]);
+      const folders = new Set(folderIds);
+      found.filter(Boolean).forEach((it) => table('notebooks').put(restored(it, folders)));
+    });
   }
 
   /** 無法復原。已經不在時不算錯誤。 */
@@ -164,12 +247,11 @@ class Store {
     });
   }
 
-  async createFolder({ name, parentId = null }) {
+  async createFolder({ name, parentId = null, color = null, createdAt = this.#now() }) {
     const cleaned = cleanName(name);
-    const createdAt = this.#now();
     return this.#create(1, ['folders'], async (table, id) => {
       const parent = parentId === null ? null : await result(table('folders').get(parentId));
-      const folder = { id, name: cleaned, parentId: parent?.id ?? null, color: null, createdAt };
+      const folder = { id, name: cleaned, parentId: parent?.id ?? null, color, createdAt };
       table('folders').put(folder);
       return folder;
     });
@@ -188,30 +270,14 @@ class Store {
   /** 移進自己底下的話，整組都會從清單中消失。 */
   moveFolder(id, parentId) {
     return this.#updateFolder(id, (folder, folders) => {
-      if (parentId !== null && !folders.has(parentId)) throw new StoreError('missing', '找不到資料夾');
-      const seen = new Set();
-      for (let next = parentId; next !== null && !seen.has(next); next = folders.get(next)?.parentId ?? null) {
-        if (next === id) throw new StoreError('invalid', '不能把資料夾移到自己裡面');
-        seen.add(next);
-      }
+      checkTarget(folders, new Set([id]), parentId);
       return { ...folder, parentId };
     });
   }
 
   /** 裡面的筆記（包含最近刪除的）與子資料夾移到上一層。 */
-  deleteFolder(id) {
-    return this.#write(['folders', 'notebooks'], null, async (table) => {
-      const [folder, folders, notebooks] = await Promise.all([
-        result(table('folders').get(id)),
-        result(table('folders').getAll()),
-        result(table('notebooks').getAll()),
-      ]);
-      if (!folder) return;
-      const { parentId } = folder;
-      folders.filter((it) => it.parentId === id).forEach((it) => table('folders').put({ ...it, parentId }));
-      notebooks.filter((it) => it.folderId === id).forEach((it) => table('notebooks').put({ ...it, folderId: parentId }));
-      table('folders').delete(id);
-    });
+  async deleteFolder(id) {
+    await this.removeItems({ folderIds: [id] });
   }
 
   // ---- 一本筆記 ----
@@ -240,9 +306,9 @@ class Store {
     );
   }
 
-  /** 頁面範本，依名稱。 */
+  /** 頁面範本，依建立順序。 */
   templates() {
-    return this.#read(['templates'], async (table) => (await result(table('templates').getAll())).sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant')));
+    return this.#read(['templates'], async (table) => result(table('templates').getAll()));
   }
 
   async addTemplate({ name, bytes }) {
@@ -250,16 +316,36 @@ class Store {
     return this.#create(1, ['templates'], async (table, id) => { table('templates').put({ id, ...row }); return id; });
   }
 
+  /** 名稱可以相同。 */
+  async renameTemplate(id, name) {
+    const cleaned = cleanName(name);
+    return this.#queue(() => this.#connection.run(['templates'], 'readwrite', async (table) => {
+      const template = await result(table('templates').get(id));
+      if (!template) throw new StoreError('missing');
+      table('templates').put({ ...template, name: cleaned });
+    }));
+  }
+
   deleteTemplate(id) {
     return this.#queue(() => this.#connection.run(['templates'], 'readwrite', async (table) => { table('templates').delete(id); }));
   }
 
-  /** 所有文字框的內容，搜尋用：[{ notebookId, text }]，text 是存檔的字串。 */
+  /**
+   * 有文字框或 PDF 的每一頁，搜尋用，依頁面順序，包含最近刪除的筆記：{ notebookId, pageId, number, texts, pdfs }[]。
+   * number 是第幾頁，由 1 開始；texts 是存檔的字串；pdfs 是底圖與放在頁面上的 { fileId, pdfPage }。
+   */
   texts() {
     return this.#read(['objects', 'pages'], async (table) => {
       const [objects, pages] = await Promise.all([result(table('objects').getAll()), result(table('pages').getAll())]);
-      const owners = new Map(pages.map((page) => [page.id, page.notebookId]));
-      return objects.filter((it) => it.kind === 'text').map((it) => ({ notebookId: owners.get(it.pageId), text: it.text }));
+      const placed = Map.groupBy(objects, ({ pageId }) => pageId), counts = new Map();
+      return pages.sort(byPosition).map(({ id, notebookId, pdf }) => {
+        const number = (counts.get(notebookId) ?? 0) + 1, on = placed.get(id) ?? [];
+        counts.set(notebookId, number);
+        return {
+          notebookId, pageId: id, number, texts: on.filter((it) => it.kind === 'text').map((it) => it.text),
+          pdfs: [...(pdf ? [pdf] : []), ...on.filter((it) => it.kind === 'pdf')].map(({ fileId, pdfPage }) => ({ fileId, pdfPage })),
+        };
+      }).filter(({ texts, pdfs }) => texts.length > 0 || pdfs.length > 0);
     });
   }
 
@@ -275,6 +361,17 @@ class Store {
   /** 找不到時為 null。 */
   file(id) {
     return this.#read(['files'], async (table) => (await result(table('files').get(id))) ?? null);
+  }
+
+  /** 沒有使用也再保留至少半天，回傳檔案是否還在。剪貼簿使用。 */
+  keepFile(id) {
+    const time = this.#now();
+    return this.#queue(() => this.#connection.run(['files'], 'readwrite', async (table) => {
+      const file = await result(table('files').get(id));
+      // 剛放進來的不必重寫一次，PDF 可能很大。
+      if (file?.storedAt < time - KEPT_FILE_MILLIS / 2) table('files').put({ ...file, storedAt: time });
+      return file !== undefined;
+    }));
   }
 
   /** 清除沒有任何物件或頁面使用的檔案。 */
@@ -378,7 +475,8 @@ class Store {
 
   // ---- 匯入與匯出 ----
 
-  async importArchive(parsed, folderId, originalBlob) {
+  /** @param options.name 不省略時一定用這個名稱，否則 App 裡有相同的識別碼時加上「（還原）」。頁面可以有 isBookmarked。 */
+  async importArchive(parsed, folderId, originalBlob, { name, isFavorite = false } = {}) {
     const unsupported = unsupportedIn(parsed);
     const readOnly = unsupported.length > 0;
     if (readOnly && !originalBlob) throw new StoreError('invalid', '沒有原檔，無法匯入只能檢視的筆記');
@@ -399,7 +497,8 @@ class Store {
       const notebook = newNotebook({
         id,
         uid: isKnown ? newUid : parsed.uid,
-        name: isKnown ? `${parsed.name}（還原）` : parsed.name,
+        name: name ?? (isKnown ? `${parsed.name}（還原）` : parsed.name),
+        isFavorite,
         folderId: folder?.id ?? null,
         // 損毀的檔案可能寫得極大，再加 1 就不是準確的整數，之後無法匯出。
         revision: parsed.revision >= 0 && parsed.revision < 2 ** 50 ? parsed.revision : 1,
@@ -645,6 +744,22 @@ class Store {
   }
 }
 
+/** moving 這些資料夾可以移到 target 裡。folders 是編號 → 資料夾，target 是 null 時代表最上層。 */
+function checkTarget(folders, moving, target) {
+  if (target !== null && !folders.has(target)) throw new StoreError('missing', '找不到資料夾');
+  const seen = new Set();
+  for (let next = target; next !== null && !seen.has(next); next = folders.get(next)?.parentId ?? null) {
+    if (moving.has(next)) throw new StoreError('invalid', '不能把資料夾移到自己裡面');
+    seen.add(next);
+  }
+}
+
+const restored = (notebook, folders) => ({
+  ...notebook,
+  folderId: folders.has(notebook.folderId) ? notebook.folderId : null,
+  deletedAt: null,
+});
+
 /** 整本裡還不支援的內容，不重複。 */
 const unsupportedIn = (parsed) => [...new Set([...parsed.unsupported, ...parsed.pages.flatMap((page) => page.unsupported ?? [])])];
 
@@ -684,6 +799,8 @@ const newNotebook = (fields) => ({
   revision: 0,
   deletedAt: null,
   readOnly: false,
+  isFavorite: false,
+  lastOpenedAt: null,
   exportedAt: null,
   exportedRevision: null,
   lastPageId: null,

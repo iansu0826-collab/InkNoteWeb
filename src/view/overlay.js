@@ -50,9 +50,10 @@ export class Overlay {
 
   /**
    * frame 是 selectionFrame 的結果或 null，similarity 是拖曳中的變換（像素）或 null。
+   * hasHandles 是 false 時只有外框，鎖定的與只能看的都不能拖動。
    * cursor 是 { x, y, radius } 或 null，part 見 #showPart。線條與把手的大小不隨拖曳縮放。
    */
-  update({ frame, similarity, cursor, part, pixelsPerMm }) {
+  update({ frame, hasHandles, similarity, cursor, part, pixelsPerMm }) {
     this.svg.style.display = frame || cursor || part ? '' : 'none';
     this.frame.style.display = frame ? '' : 'none';
     this.cursor.style.display = cursor ? '' : 'none';
@@ -62,6 +63,7 @@ export class Overlay {
     if (!frame) return;
     const map = (p) => (similarity ? mapPoint(similarity, p) : p);
     const line = 1.5 * this.ratio;
+    for (const node of [this.stem, ...this.corners, this.rotate]) node.style.display = hasHandles ? '' : 'none';
     const corners = Object.values(frame.corners).map(map), base = map(frame.rotateBase), handle = map(frame.rotateHandle);
     set(this.outline, { points: corners.map((p) => `${p.x},${p.y}`).join(' '), 'stroke-width': line });
     set(this.stem, { x1: base.x, y1: base.y, x2: handle.x, y2: handle.y, 'stroke-width': line });

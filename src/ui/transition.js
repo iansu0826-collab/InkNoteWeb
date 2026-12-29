@@ -73,6 +73,7 @@ function copyOf(canvas) {
  * @param {HTMLElement} options.editor 已經在畫面上的編輯畫面。
  * @param {HTMLElement} options.list 清單，蓋在 editor 上面直到完全被遮住，結束時由這裡移除。
  * @param {{card: DOMRect, pictures: {card: ?HTMLCanvasElement, page: ?HTMLCanvasElement}}} options.opening 還沒畫好的是 null，這時顯示白紙。
+ * card 是 null 時（從搜尋的結果打開）只把清單淡出。
  * @param {() => ?{left,top,width,height}} options.pageRect 即將顯示的那一頁在視窗裡的位置。
  * @param {() => Promise} options.whenShown 頁面畫好時完成。
  */
@@ -86,6 +87,12 @@ export async function playOpening({ editor, list, opening: { card, pictures }, p
     const shown = whenShown()
     await frames(SETUP_FRAMES)
     if (transition.isOver) return undefined
+    if (!card) {
+      await Promise.race([shown, wait(READY_MILLIS)])
+      await frames(DRAWING_FRAMES)
+      if (!transition.isOver) transition.own(play(list, [{ opacity: 1 }, { opacity: 0 }], MOTION.REVEAL, transition.end))
+      return undefined
+    }
 
     const area = editor.querySelector('.editor-view').getBoundingClientRect(), page = pageRect() ?? area
     const picture = h('div', { class: 'opening-page' }, pictures.page ?? '')

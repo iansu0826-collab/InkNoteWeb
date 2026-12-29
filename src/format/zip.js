@@ -24,8 +24,9 @@ const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, n) => {
   return n;
 });
 
-export function crc32(bytes) {
-  let crc = -1;
+/** @param previous 分段計算時，前面的結果。 */
+export function crc32(bytes, previous = 0) {
+  let crc = ~previous;
   for (let i = 0; i < bytes.length; i++) crc = CRC_TABLE[(crc ^ bytes[i]) & 255] ^ (crc >>> 8);
   return ~crc >>> 0;
 }
@@ -135,6 +136,47 @@ export async function openZip(blob) {
   };
 }
 
+/** 項目的開頭與目錄裡的那一筆，名稱要另外接在後面。 */
+function headersOf({ nameBytes, method, crc, packed, size, start }) {
+  // 兩種開頭共有的 26 個位元組：版本、旗標、壓縮方式、時間、日期、CRC、兩種大小、名稱長度、附加資料長度。
+  const shared = new DataView(new ArrayBuffer(26));
+  shared.setUint16(0, VERSION, true);
+  shared.setUint16(2, UTF8, true);
+  shared.setUint16(4, method, true);
+  shared.setUint16(8, FIXED_DATE, true);
+  shared.setUint32(10, crc, true);
+  shared.setUint32(14, packed, true);
+  shared.setUint32(18, size, true);
+  shared.setUint16(22, nameBytes.length, true);
+  const sharedBytes = new Uint8Array(shared.buffer);
+
+  const local = new Uint8Array(LOCAL_BYTES);
+  new DataView(local.buffer).setUint32(0, LOCAL_SIGNATURE, true);
+  local.set(sharedBytes, 4);
+
+  const listed = new Uint8Array(DIRECTORY_BYTES);
+  const view = new DataView(listed.buffer);
+  view.setUint32(0, DIRECTORY_SIGNATURE, true);
+  view.setUint16(4, VERSION, true);
+  listed.set(sharedBytes, 6);
+  view.setUint32(42, start, true);
+  return { local, listed };
+}
+
+/** 檔案的結尾：目錄與最後的 22 個位元組。directory 每個項目有開頭與名稱兩段。 */
+function endOf(directory, position) {
+  const count = directory.length / 2;
+  const directoryBytes = directory.reduce((sum, it) => sum + it.length, 0);
+  check(count < 0xffff && position + directoryBytes < 0xffffffff, '檔案太大');
+  const end = new DataView(new ArrayBuffer(END_BYTES));
+  end.setUint32(0, END_SIGNATURE, true);
+  end.setUint16(8, count, true);
+  end.setUint16(10, count, true);
+  end.setUint32(12, directoryBytes, true);
+  end.setUint32(16, position, true);
+  return [...directory, new Uint8Array(end.buffer)];
+}
+
 /**
  * 大小直接寫在項目開頭，不使用 data descriptor。
  *
@@ -154,41 +196,109 @@ export async function writeZip(entries, type) {
       new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw')),
       Infinity,
     );
-    // 兩種開頭共有的 26 個位元組：版本、旗標、壓縮方式、時間、日期、CRC、兩種大小、名稱長度、附加資料長度。
-    const shared = new DataView(new ArrayBuffer(26));
-    shared.setUint16(0, VERSION, true);
-    shared.setUint16(2, UTF8, true);
-    shared.setUint16(4, DEFLATED, true);
-    shared.setUint16(8, FIXED_DATE, true);
-    shared.setUint32(10, crc32(bytes), true);
-    shared.setUint32(14, packed.length, true);
-    shared.setUint32(18, bytes.length, true);
-    shared.setUint16(22, nameBytes.length, true);
-    const sharedBytes = new Uint8Array(shared.buffer);
-
-    const local = new Uint8Array(LOCAL_BYTES);
-    new DataView(local.buffer).setUint32(0, LOCAL_SIGNATURE, true);
-    local.set(sharedBytes, 4);
-
-    const listed = new Uint8Array(DIRECTORY_BYTES);
-    const view = new DataView(listed.buffer);
-    view.setUint32(0, DIRECTORY_SIGNATURE, true);
-    view.setUint16(4, VERSION, true);
-    listed.set(sharedBytes, 6);
-    view.setUint32(42, position, true);
+    const { local, listed } = headersOf({ nameBytes, method: DEFLATED, crc: crc32(bytes), packed: packed.length, size: bytes.length, start: position });
     directory.push(listed, nameBytes);
 
     position += add(parts, local) + add(parts, nameBytes) + add(parts, packed);
     check(position < 0xffffffff && bytes.length < 0xffffffff, '檔案太大');
   }
-  const count = directory.length / 2;
-  const directoryBytes = directory.reduce((sum, it) => sum + it.length, 0);
-  check(count < 0xffff && position + directoryBytes < 0xffffffff, '檔案太大');
-  const end = new DataView(new ArrayBuffer(END_BYTES));
-  end.setUint32(0, END_SIGNATURE, true);
-  end.setUint16(8, count, true);
-  end.setUint16(10, count, true);
-  end.setUint32(12, directoryBytes, true);
-  end.setUint32(16, position, true);
-  return new Blob([...parts, ...directory, end], { type });
+  return new Blob([...parts, ...endOf(directory, position)], { type });
+}
+
+// ---- 很大的檔案（全部筆記的備份）：項目不壓縮，一次只有一小段在記憶體裡 ----
+
+const WINDOW = 1024 * 1024;
+
+export class ZipTooLargeError extends Error { name = 'ZipTooLargeError'; }
+
+/** 逐一寫出不壓縮的項目。write(Blob|Uint8Array) 把內容接在檔案後面。 */
+export class StoredZip {
+  #write;
+  #directory = [];
+  #position = 0;
+
+  constructor(write) { this.#write = write; }
+
+  async add(name, content) {
+    let crc = 0;
+    for (let at = 0; at < content.size; at += WINDOW) crc = crc32(new Uint8Array(await content.slice(at, at + WINDOW).arrayBuffer()), crc);
+    const nameBytes = new TextEncoder().encode(name);
+    const { local, listed } = headersOf({ nameBytes, method: STORED, crc, packed: content.size, size: content.size, start: this.#position });
+    // 留 16 MB 給目錄。
+    const next = this.#position + local.length + nameBytes.length + content.size;
+    if (next > 0xfeffffff) throw new ZipTooLargeError('檔案超過 4 GB');
+    for (const part of [local, nameBytes, content]) await this.#write(part);
+    this.#directory.push(listed, nameBytes);
+    this.#position = next;
+  }
+
+  async finish() {
+    for (const part of endOf(this.#directory, this.#position)) await this.#write(part);
+  }
+}
+
+/**
+ * 從頭依序讀取沒有壓縮的項目，不看目錄，所以後半損毀的檔案仍讀得到前面。content 是 Blob，CRC 不符時是 null；
+ * 結構不正確或檔案不完整時丟出錯誤，在這之前的項目都已經交出。
+ *
+ * shortcut: 只認得沒有壓縮的內容（包含三星版寫的 deflate 未壓縮區塊），備份改成壓縮時要改。
+ */
+export async function* walkZip(blob) {
+  let bytes = new Uint8Array(0), start = 0, position = 0;
+  const take = async (count) => {
+    if (position + count > start + bytes.length) {
+      bytes = new Uint8Array(await blob.slice(position, position + Math.max(count, WINDOW)).arrayBuffer());
+      start = position;
+      check(count <= bytes.length, '檔案不完整');
+    }
+    position += count;
+    return bytes.subarray(position - start - count, position - start);
+  };
+  const viewOf = async (count) => { const part = await take(count); return new DataView(part.buffer, part.byteOffset, count); };
+
+  for (;;) {
+    const signature = (await viewOf(4)).getUint32(0, true);
+    if (signature === DIRECTORY_SIGNATURE || signature === END_SIGNATURE) return;
+    check(signature === LOCAL_SIGNATURE, '項目的開頭不正確');
+    const local = await viewOf(LOCAL_BYTES - 4);
+    const flags = local.getUint16(2, true), method = local.getUint16(4, true), hasDescriptor = (flags & HAS_DESCRIPTOR) !== 0;
+    let wanted = local.getUint32(10, true);
+    const size = local.getUint32(18, true), nameBytes = local.getUint16(22, true), extraBytes = local.getUint16(24, true);
+    check(!(flags & ENCRYPTED) && (method === DEFLATED || (method === STORED && !hasDescriptor)), '不支援的項目');
+    const name = new TextDecoder().decode(await take(nameBytes));
+    await take(extraBytes);
+
+    let crc = 0, content;
+    if (method === STORED) {
+      const from = position;
+      check(from + size <= blob.size, '檔案不完整');
+      for (let left = size; left > 0; left -= WINDOW) crc = crc32(await take(Math.min(left, WINDOW)), crc);
+      content = blob.slice(from, position);
+    } else {
+      const parts = [];
+      let pending = [], pendingBytes = 0, isLast = false;
+      while (!isLast) {
+        const block = await viewOf(5), length = block.getUint16(1, true);
+        isLast = (block.getUint8(0) & 1) === 1;
+        check((block.getUint8(0) & 6) === 0 && block.getUint16(3, true) === (~length & 0xffff), '不支援的壓縮方式');
+        const part = (await take(length)).slice();
+        crc = crc32(part, crc);
+        pending.push(part);
+        pendingBytes += length;
+        // 分段放進 Blob，瀏覽器才能移出記憶體。
+        if (pendingBytes >= WINDOW || isLast) {
+          parts.push(new Blob(pending));
+          pending = [];
+          pendingBytes = 0;
+        }
+      }
+      content = new Blob(parts);
+      if (hasDescriptor) {
+        const sums = await viewOf(DESCRIPTOR_BYTES);
+        check(sums.getUint32(0, true) === DESCRIPTOR_SIGNATURE, `${name} 的結尾不正確`);
+        wanted = sums.getUint32(4, true);
+      }
+    }
+    yield { name, content: crc === wanted ? content : null };
+  }
 }

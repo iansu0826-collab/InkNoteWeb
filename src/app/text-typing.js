@@ -5,6 +5,7 @@
 // host 是控制器提供的功能：
 //   paperOf(pageId)   objectsOf(pageId) 由下往上   visibleRight(pageId) 這一頁看得見的右緣，不知道時為 Infinity
 //   replace(pageId, original, fields)  存檔，一個復原步驟。original 是 null 時新增，fields 是 null 時刪除
+//   select(pageId, objectId)  選取鎖定的文字框
 //   show()            typing 或 style 改變了
 //   measure           見 edit/text.js 的 wrapped
 import { hitsObject, objectBounds, turned, withinReach } from '../edit/objects.js';
@@ -48,6 +49,11 @@ export class TextTyping {
   tap(pageId, point) {
     this.finish();
     const existing = this.#host.objectsOf(pageId).findLast((it) => it.kind === 'text' && hitsObject(it, point));
+    if (existing?.isLocked) {
+      // 不能修改，但要看得到怎麼解除鎖定。
+      this.#host.select(pageId, existing.id);
+      return;
+    }
     if (existing) {
       const local = turned(point.x - existing.x, point.y - existing.y, -existing.radians);
       this.edit(pageId, existing, { x: local.x + existing.width / 2, y: local.y + existing.height / 2 });

@@ -1,11 +1,13 @@
 import { StoreError, openStore } from '../store/store.js';
 import { loadEngine } from '../engine/ink.js';
 import { PageView } from '../view/NotebookView.js';
+import { Clipboard } from './clipboard.js';
 import { createController } from './controller.js';
 import { NotebookLocks } from './notebook-lock.js';
 import { mountLibrary } from '../ui/library/LibraryScreen.js';
 import { mountEditor } from '../ui/editor/EditorScreen.js';
 import { readArchive, writeArchive } from '../format/archive.js';
+import { cleanTemporaryFiles, createLibraryBackup } from './library-backup.js';
 import { requestPersistence, storageStatus } from './storage.js';
 import { prepareImage } from '../ui/editor/images.js';
 import { exportNotebook } from '../ui/export/flow.js';
@@ -19,6 +21,8 @@ let isSwitching = false;
 /** 為了更新而存好並離開目前的筆記，回傳是否已經存好。在清單時沒有東西要存。 */
 let leaveNotebook = async () => true;
 const locks = new NotebookLocks();
+/** 所有筆記共用，換一本也能貼上。 */
+const clipboard = new Clipboard();
 /** 放棄後仍有一次寫入沒有結束的筆記。這時重新打開的話，那次寫入可能蓋掉新的內容。 */
 const stuck = new Set();
 
@@ -66,6 +70,8 @@ async function start() {
   const [store, engine] = await Promise.all([openStore({ indexedDB, now: Date.now }), loadEngine()]);
   // 清掉已經沒有使用的圖片，失敗不影響使用。
   store.collectFiles().catch((error) => console.warn('沒有清除不用的圖片', error));
+  cleanTemporaryFiles().catch((error) => console.warn('沒有清除備份的暫存檔', error));
+  const backups = createLibraryBackup({ store });
 
   /** 清單上的一本筆記，匯出用的部分與 controller 相同，見 ui/export/flow.js。 */
   async function exportFromLibrary(id) {
@@ -133,12 +139,13 @@ async function start() {
     screen?.destroy();
     host.replaceChildren();
     leaveNotebook = async () => true;
-    const library = mountLibrary(host, { store, engine, onOpen: showEditor, onImport: importArchive, onReread: rereadOriginal, onExport: exportFromLibrary, storageStatus, updates: window.inkNoteUpdate });
+    const library = mountLibrary(host, { store, engine, onOpen: showEditor, onImport: importArchive, onReread: rereadOriginal, onExport: exportFromLibrary, storageStatus, updates: window.inkNoteUpdate, backups });
     shrink?.(library, closing.id);
     return library;
   });
 
-  const showEditor = (notebookId) => show(async () => {
+  /** pageId 省略時是上次的那一頁。 */
+  const showEditor = (notebookId, pageId) => show(async () => {
     if (stuck.has(notebookId)) {
       toast('這本筆記還有一次存檔沒有結束，重新開啟 App 之後才能再打開');
       return null;
@@ -147,9 +154,12 @@ async function start() {
     let onAsked = () => {}, onTaken = () => {};
     const lock = await claimNotebook(store, notebookId, { onAsked: () => onAsked(), onTaken: () => onTaken() });
     if (!lock) return null;
-    const controller = createController({ store, engine, notebookId, createView: (viewHost, ...rest) => new PageView(viewHost, ...rest) });
+    const controller = createController({
+      store, engine, notebookId, clipboard, createView: (viewHost, ...rest) => new PageView(viewHost, ...rest),
+      lockNotebook: (id) => locks.claim(id, { onAsked() {}, onTaken() {} }),
+    });
     try {
-      await controller.open();
+      await controller.open(pageId);
       if (lock.isTaken) throw new StoreError('taken');
     } catch (error) {
       await controller.discard().catch(console.error);
@@ -200,6 +210,7 @@ async function start() {
       },
     });
     controller.attachView(editor.viewHost);
+    store.markOpened(notebookId).catch((error) => console.warn('沒有記下打開的時間', error));
     if (list) playOpening({ editor: editor.node, list, opening, pageRect: () => controller.pageRect, whenShown: () => controller.whenShown() });
     /** 存好並回到清單。回傳是否已經存好。 */
     const leaveFor = async (reason) => {

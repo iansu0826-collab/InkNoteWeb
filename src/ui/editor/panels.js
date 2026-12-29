@@ -99,8 +99,8 @@ function swatches(colors, onPick) {
   }
 }
 
-/** 色盤與濃淡拉桿。選色途中記住色相，經過黑、白、灰時才不會跑掉。 */
-function colorPicker(onColor) {
+/** 色盤與濃淡拉桿。選色途中記住色相，經過黑、白、灰時才不會跑掉。環狀選單只用其中的色盤，濃淡由 picked 與 pick 調整。 */
+export function colorPicker(onColor) {
   let picked = pickedOf(0)
   const marker = h('span', { class: 'disc-marker' })
   const disc = h('div', {
@@ -147,6 +147,8 @@ function colorPicker(onColor) {
     pick(pickAt(picked, (picked.hue + hue + 360) % 360, Math.min(Math.max(picked.saturation + saturation, 0), 1)))
   })
   return {
+    get picked() { return picked },
+    pick,
     nodes: [disc, h('div', { class: 'shade-row' }, h('span', { text: '淡' }), shade, h('span', { text: '濃' }))],
     /** 顏色從別處改變時，例如選了常用顏色，色盤要跟著移動。 */
     update(color) {
@@ -168,16 +170,16 @@ function lineChips(onPick) {
 }
 
 /** 畫在白紙上的線，兩端是最輕、中間是最重時的粗細。 */
-function linePreview(height = 36) {
+export function linePreview(height = 36, wide = PREVIEW_WIDTH) {
   const path = svg('path', {})
   const node = h('div', { class: 'paper-preview', role: 'img', 'aria-label': '粗細、顏色與壓感的預覽' },
-    svg('svg', { width: PREVIEW_WIDTH, height, viewBox: `0 0 ${PREVIEW_WIDTH} ${height}` }, path))
+    svg('svg', { width: wide, height, viewBox: `0 0 ${wide} ${height}` }, path))
   return {
     node,
     update(pen, pressure) {
       const edge = Array.from({ length: PREVIEW_STEPS + 1 }, (_, i) => {
         const fraction = i / PREVIEW_STEPS
-        return [16 + (PREVIEW_WIDTH - 32) * fraction, (pen.widthMicrometers / 2000) * PIXELS_PER_MM * previewScale(fraction, pressure)]
+        return [16 + (wide - 32) * fraction, (pen.widthMicrometers / 2000) * PIXELS_PER_MM * previewScale(fraction, pressure)]
       })
       const side = (points, sign) => points.map(([x, half]) => `${x.toFixed(1)},${(height / 2 + sign * half).toFixed(2)}`)
       path.setAttribute('d', `M${[...side(edge, -1), ...side(edge.toReversed(), 1)].join('L')}Z`)
@@ -186,11 +188,11 @@ function linePreview(height = 36) {
       path.setAttribute('stroke', pattern ? cssColor(pen.color) : 'none')
       if (!pattern) return
       // 虛線不顯示壓感。圓頭會讓短線兩端各多出半個筆寬。
-      const wide = (pen.widthMicrometers / 1000) * PIXELS_PER_MM, [dash, gap] = pattern
-      path.setAttribute('d', `M16,${height / 2}H${PREVIEW_WIDTH - 16}`)
-      path.setAttribute('stroke-width', wide)
+      const penWide = (pen.widthMicrometers / 1000) * PIXELS_PER_MM, [dash, gap] = pattern
+      path.setAttribute('d', `M16,${height / 2}H${wide - 16}`)
+      path.setAttribute('stroke-width', penWide)
       path.setAttribute('stroke-linecap', 'round')
-      path.setAttribute('stroke-dasharray', `${(dash - 1) * wide} ${(gap + 1) * wide}`)
+      path.setAttribute('stroke-dasharray', `${(dash - 1) * penWide} ${(gap + 1) * penWide}`)
     },
   }
 }
@@ -303,12 +305,16 @@ export function toolbarSettings(prefs, onChange) {
   const scribble = h('input', { type: 'checkbox' })
   scribble.checked = prefs.scribble
   scribble.addEventListener('change', () => onChange({ scribble: scribble.checked }))
+  const ring = h('input', { type: 'checkbox' })
+  ring.checked = prefs.ring
+  ring.addEventListener('change', () => onChange({ ring: ring.checked }))
   return h('div', { class: 'text-dialog' },
     row('顏色快捷位', 'colorCount', COLOR_COUNT_RANGE), row('螢光筆顏色快捷位', 'highlighterColorCount', COLOR_COUNT_RANGE),
     row('粗細快捷位', 'widthCount', WIDTH_COUNT_RANGE),
     h('p', { text: '減少時只會隱藏，之後加回來仍是原本的設定。放不下時，工具列可以左右滑動。' }),
     h('label', { class: 'choice' }, scribble, h('span', { text: '來回塗掉筆跡：用筆在字上來回畫幾次，提筆後就刪除' })),
-    h('p', { class: 'dialog-note', text: '塗錯時按一次「復原」，原本的字和剛畫的線都會回來。' }))
+    h('p', { class: 'dialog-note', text: '塗錯時按一次「復原」，原本的字和剛畫的線都會回來。' }),
+    h('label', { class: 'choice' }, ring, h('span', { text: '環狀選單：用一根手指按住頁面，在手指旁邊打開筆的設定' })))
 }
 
 /** 調整螢光筆。顏色包含不透明度，換顏色時不透明度不變。 */

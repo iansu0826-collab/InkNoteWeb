@@ -105,6 +105,40 @@ export function inspectPdf(bytes, { onProgress, signal } = {}) {
   });
 }
 
+/**
+ * 逐頁讀取文字，產生 { page, text }，page 由 0 開始，讀不出來的 text 是 null。換行是「\n」。bytes 會被拿走。
+ *
+ * 自己另外打開一份，不排隊，所以不會擋住正在顯示的 PDF，也不必等它。中止時立刻丟出原因並關閉。
+ */
+export async function* pageTexts(bytes, pages, { signal } = {}) {
+  signal?.throwIfAborted();
+  const doc = await open(bytes);
+  let stop;
+  // 關閉檔案後，途中的讀取不一定會有回應，所以不可只等它。
+  const stopped = new Promise((_, reject) => { stop = () => reject(signal.reason); });
+  stopped.catch(() => {});
+  signal?.addEventListener('abort', stop);
+  try {
+    signal?.throwIfAborted();
+    for (const page of pages) {
+      const reading = textOf(doc, page).catch((error) => { if (!signal?.aborted) console.warn(`PDF 第 ${page + 1} 頁讀不出文字`, error); return null; });
+      yield { page, text: await Promise.race([reading, stopped]) };
+    }
+  } finally {
+    signal?.removeEventListener('abort', stop);
+    await close(doc);
+  }
+}
+
+async function textOf(doc, index) {
+  const page = await doc.getPage(index + 1);
+  try {
+    return (await page.getTextContent()).items.map(({ str, hasEOL }) => (hasEOL ? `${str}\n` : str)).join('');
+  } finally {
+    page.cleanup();
+  }
+}
+
 /** 一頁的大小。readFile(fileId) 回傳 store 的檔案。 */
 export const pdfPageSize = (source, readFile) => inTurn(async () => sizeOf(await pageOf(source, readFile)));
 

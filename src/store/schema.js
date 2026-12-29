@@ -33,6 +33,11 @@ export const MIGRATIONS = [
   // 第 5 版：頁面可以有 pdf { fileId, pdfPage, place? }（見 core/paper.js），物件可以是 kind:'pdf' 並有 pdfPage，
   // files 可以是 { kind:'pdf', name, pageCount, … }。只提高版本，讓還開著的舊畫面不能再存檔，否則底圖會消失。
   () => {},
+  // 第 6 版：筆記可以有 isFavorite 與 lastOpenedAt（毫秒），頁面可以有 isBookmarked，沒有時是 false 與 null。
+  // 只提高版本，讓還開著的舊畫面不能再存檔，否則復原刪除的頁面時書籤會消失。
+  () => {},
+  // 第 7 版：筆跡與物件可以有 isLocked，沒有時是 false。只提高版本，讓還開著的舊畫面不能再存檔，否則鎖定會消失。
+  () => {},
 ];
 
 export function migrate(db, tx, oldVersion, migrations = MIGRATIONS) {

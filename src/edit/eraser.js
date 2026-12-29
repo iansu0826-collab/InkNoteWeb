@@ -26,7 +26,7 @@ const range = (start, end) => ({ start: Math.fround(start), end: Math.fround(end
 
 // ---- 頁面上的筆跡 ----
 
-/** 碰到的整筆筆跡的編號。已經擦掉的部分不算碰到。 */
+/** 碰到的整筆筆跡的編號。已經擦掉的部分不算碰到。鎖定的筆跡都不會碰到，局部擦除與來回塗掉也一樣。 */
 export function wholeErase(strokes, from, to, radius) {
   const ids = [];
   forEachCut(strokes, from, to, radius, (stroke) => ids.push(stroke.id), true);
@@ -73,6 +73,7 @@ export function prepareErasing(strokes) {
 function forEachCut(strokes, from, to, radius, action, countsGaps = false) {
   const sweep = createSweep(from, to, radius);
   for (const stroke of strokes) {
+    if (stroke.isLocked) continue;
     const target = targetOf(stroke);
     if (!target || !overlaps(target.box, sweep.bounds)) continue;
     // 碰到時才留下輸入點，寫滿的頁面才不會多佔好幾 MB 的記憶體。

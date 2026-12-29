@@ -47,10 +47,10 @@ async function make(title, isCancellable, action) {
 }
 
 /** 產生檔案需要時間，iPad 只允許在按下按鈕後立刻打開分享畫面，所以要再按一次。回傳是否存了。 */
-async function hand(title, message, files) {
+export async function hand(title, message, files) {
   const answer = await openDialog({
     title,
-    body: h('p', { text: message }),
+    body: h('p', { style: { 'white-space': 'pre-line' }, text: message }),
     actions: [{ label: '取消' }, { label: '存檔或分享', kind: 'primary', value: 'save' }],
   })
   if (answer !== 'save') return false

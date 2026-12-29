@@ -7,7 +7,7 @@ import { concat, openZip, writeZip } from './zip.js';
 // ZIP 裡依序是 inknote.json、pages/1.strokes…、pdfs/1.pdf…、images/1.image…，沒有其他項目。
 // 每頁依繪製順序是每一筆的長度與資料，最後是前面所有位元組的 SHA-256。整數都是 big endian。
 //
-// 能讀第 1 到 10 版。能不能編輯看內容，不看版本：有 UNSUPPORTED 的任何一項就只能看，也不能從這裡寫出，否則那些內容會消失。
+// 能讀第 1 到 10 版與第 12 版。能不能編輯看內容，不看版本：有 UNSUPPORTED 的任何一項就只能看，也不能從這裡寫出，否則那些內容會消失。
 // 支援新的內容後，先前只能看的筆記再從原檔重新讀取（ui/library/model.js 的 canReread）。
 
 const APP_NAME = 'InkNote';
@@ -22,12 +22,17 @@ const VERSION_PATTERNS = 7;
 const VERSION_SAMSUNG_STYLES = 8;
 const VERSION_OPACITY = 9;
 const VERSION_PAPERS = 10;
+/** 保留給 iPad 的筆刷，還沒有使用。 */
+const VERSION_IPAD_PENS = 11;
+const VERSION_LOCKS = 12;
 const MANIFEST_ENTRY = 'inknote.json';
 
 const HAS_PRESSURE = 1;
 const HAS_ERASURES = 2;
 /** 第 4 版才有。 */
 const HAS_TURN = 4;
+/** 第 12 版才有，沒有額外的資料。 */
+const IS_LOCKED = 8;
 
 const STROKE_FIXED_BYTES = 1 + 4 + 8 + 4 + 4;
 const HASH_BYTES = 32;
@@ -134,6 +139,7 @@ function checkObject(item, version, images, pdfs) {
   return isPlain ? {
     ...(isText ? { kind: 'text', text: item.text } : isPdf ? { kind: 'pdf', pdf: item.pdf, pdfPage: item.pdfPage } : { kind: 'image', image: item.image }), x: values.centerX, y: values.centerY, width: values.width, height: values.height, radians: values.radians,
     crop: { left: values.cropLeft, top: values.cropTop, right: values.cropRight, bottom: values.cropBottom }, order: 0, createdAt: item.createdAt,
+    ...(version >= VERSION_LOCKS && item.locked === true && { isLocked: true }),
   } : null;
 }
 
@@ -163,7 +169,7 @@ function parseManifest(bytes) {
   const json = JSON.parse(decodeText(bytes));
   check(json.app === APP_NAME, '不是 InkNote 的檔案');
   const version = int(json.formatVersion);
-  if (version > VERSION_PAPERS) throw new ArchiveError('newer');
+  if (version > VERSION_LOCKS || version === VERSION_IPAD_PENS) throw new ArchiveError('newer');
   check(version >= VERSION_PLAIN, `不存在的格式版本 ${version}`);
   const hasObjects = version >= VERSION_OBJECTS;
 
@@ -239,7 +245,7 @@ function encodeStroke(stroke) {
   view.setInt32(0, size);
   view.setUint8(
     4,
-    (hasPressure ? HAS_PRESSURE : 0) | (erasures == null ? 0 : HAS_ERASURES) | (isTurned ? HAS_TURN : 0),
+    (hasPressure ? HAS_PRESSURE : 0) | (erasures == null ? 0 : HAS_ERASURES) | (isTurned ? HAS_TURN : 0) | (stroke.isLocked ? IS_LOCKED : 0),
   );
   view.setInt32(5, int(stroke.penVersion));
   view.setBigInt64(9, BigInt(long(stroke.createdAt)));
@@ -263,10 +269,10 @@ function encodeStroke(stroke) {
 }
 
 /** 超出範圍的讀取由 DataView 丟出錯誤。 */
-function decodeStroke(bytes, canBeTurned) {
+function decodeStroke(bytes, version) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
   const flags = view.getUint8(0);
-  const known = HAS_PRESSURE | HAS_ERASURES | (canBeTurned ? HAS_TURN : 0);
+  const known = HAS_PRESSURE | HAS_ERASURES | (version >= VERSION_TURNED ? HAS_TURN : 0) | (version >= VERSION_LOCKS ? IS_LOCKED : 0);
   check((flags & ~known) === 0, `不支援的筆跡欄位：${flags}`);
   let at = STROKE_FIXED_BYTES;
   let pressurePercent = null;
@@ -299,12 +305,13 @@ function decodeStroke(bytes, canBeTurned) {
     widthMicrometers: view.getInt32(13),
     color: view.getInt32(17),
     pressurePercent,
+    ...(flags & IS_LOCKED && { isLocked: true }),
   };
   check(at === bytes.length, '筆跡資料長度不符');
   return stroke;
 }
 
-async function decodePage(bytes, strokeCount, canBeTurned) {
+async function decodePage(bytes, strokeCount, version) {
   const end = bytes.length - HASH_BYTES;
   check(end >= 0, '頁面不完整');
   const hash = await digest(bytes.subarray(0, end));
@@ -316,7 +323,7 @@ async function decodePage(bytes, strokeCount, canBeTurned) {
     const size = view.getInt32(at);
     at += 4;
     check(size >= STROKE_FIXED_BYTES && size <= MAX_STROKE_BYTES && size <= end - at, '筆跡資料長度不符');
-    strokes.push(decodeStroke(bytes.subarray(at, at + size), canBeTurned));
+    strokes.push(decodeStroke(bytes.subarray(at, at + size), version));
     at += size;
   }
   check(at === end, '頁面有多餘的內容');
@@ -360,7 +367,7 @@ async function read(blob) {
   for (const { strokeCount, ...page } of manifest.pages) {
     const bytes = await zip.read(entry++, budget);
     budget -= bytes.length;
-    const strokes = await decodePage(bytes, strokeCount, manifest.formatVersion >= VERSION_TURNED);
+    const strokes = await decodePage(bytes, strokeCount, manifest.formatVersion);
     pages.push({ ...page, strokes });
   }
   const all = new Set(pages.flatMap((it) => it.unsupported));
@@ -404,7 +411,7 @@ function objectJson(it, zOrder, images, pdfs) {
     : isPdf ? within(it.pdf, pdfs) && int(it.pdfPage) >= 0 : it.kind === 'image' && within(it.image, images), '不支援的物件');
   check(it.width > 0 && it.height > 0, '物件的大小不正確');
   const values = [it.x, it.y, it.width, it.height, it.radians, it.crop.left, it.crop.top, it.crop.right, it.crop.bottom];
-  return { kind: it.kind, ...(isText ? { text: it.text } : isPdf ? { pdf: it.pdf, pdfPage: it.pdfPage } : { image: it.image }), zOrder, ...Object.fromEntries(FLOATS.map((name, i) => [name, bitsOf(values[i])])), createdAt: long(it.createdAt) };
+  return { kind: it.kind, ...(isText ? { text: it.text } : isPdf ? { pdf: it.pdf, pdfPage: it.pdfPage } : { image: it.image }), zOrder, ...Object.fromEntries(FLOATS.map((name, i) => [name, bitsOf(values[i])])), createdAt: long(it.createdAt), ...(it.isLocked && { locked: true }) };
 }
 
 /** 寫成剛好需要的最低版本，三星版的舊版 App 也能還原。規則與三星版相同。formatVersion 不使用。 */
@@ -419,7 +426,9 @@ export async function writeArchive(parsed) {
   const papers = parsed.pages.map((page) => (page.paper && !samePaper(page.paper, A4) ? page.paper : null));
   check(papers.every((it) => it === null || isPaper(it)), '紙張的大小不正確');
   const hasKind = (kind) => parsed.pages.some((page) => page.objects?.some((it) => it.kind === kind));
-  const version = papers.some(Boolean) || parsed.pages.some((page) => page.pdf?.place) ? VERSION_PAPERS
+  const isLocked = parsed.pages.some((page) => [...page.strokes, ...(page.objects ?? [])].some((it) => it.isLocked));
+  const version = isLocked ? VERSION_LOCKS
+    : papers.some(Boolean) || parsed.pages.some((page) => page.pdf?.place) ? VERSION_PAPERS
     : hasPen('highlighter-opacity') ? VERSION_OPACITY
     : hasSamsungStyle ? VERSION_SAMSUNG_STYLES
     : PATTERNED_PENS.some(hasPen) ? VERSION_PATTERNS
@@ -472,4 +481,26 @@ export async function writeArchive(parsed) {
     for (const [index, { bytes }] of images.entries()) yield { name: imageEntry(index), bytes };
   }
   return writeZip(entries(), 'application/octet-stream');
+}
+
+/**
+ * 頁面上看得到的內容的雜湊，用來判斷兩本是不是一樣（ArchiveFormat.kt 的 contentKey）。不包含名稱、識別碼、時間與鎖定。
+ * 只能用在沒有 unsupported 的內容，否則不同的也可能算成相同。
+ */
+export async function contentKey({ pages, pdfs = [], images = [] }) {
+  const hashes = (files) => Promise.all(files.map(async ({ bytes }) => toHex(await digest(bytes))));
+  const [pdfHashes, imageHashes] = [await hashes(pdfs), await hashes(images)];
+  const keys = [];
+  for (const { style, paper, pdf, strokes, objects = [] } of pages) {
+    const { width, height } = paper ?? A4;
+    const encoded = concat(strokes.map((it) => encodeStroke({ ...it, isLocked: false })));
+    keys.push([
+      style, width, height, pdf ? { ...pdfJson(pdf, pdfs), pdf: pdfHashes[pdf.pdf] } : null, toHex(await digest(encoded)),
+      objects.map((it) => ({
+        ...objectJson({ ...it, createdAt: 0, isLocked: false }, 0, images, pdfs),
+        ...(it.kind === 'image' && { image: imageHashes[it.image] }), ...(it.kind === 'pdf' && { pdf: pdfHashes[it.pdf] }),
+      })),
+    ]);
+  }
+  return toHex(await digest(new TextEncoder().encode(JSON.stringify(keys))));
 }

@@ -1,4 +1,4 @@
-/** 所有頁面的縮圖，蓋住整個編輯畫面：新增、刪除、複製、移動、底紋、多選與長按拖動排序。 */
+/** 所有頁面的縮圖，蓋住整個編輯畫面（PageOverview.kt、PageSelectionBars.kt）：新增、刪除、複製、移動、書籤、底紋、多選與長按拖動排序。 */
 import { paperOf, samePaper } from '../../core/paper.js'
 import { askPaper } from './paper.js'
 import { loadImages } from '../../engine/images.js'
@@ -7,7 +7,10 @@ import { openDialog, openMenu, toast } from '../dialog.js'
 import { h } from '../library/dom.js'
 import { exportNotebook } from '../export/flow.js'
 import { deleteMessage } from './logic.js'
-import { EdgeScroll, moveOf, nearestCell, PageDrag, PageSelection } from './pageDrag.js'
+import { bookmarkIcon } from './icons.js'
+import { EdgeScroll, moveOf, nearestCell, PageDrag, PageSelection, shownPages } from './pageDrag.js'
+import { sendPages } from './sendPages.js'
+import { browseTemplates, fitPaper, saveTemplate } from './templates.js'
 
 const HOLD_MILLIS = 400
 /** 長按途中移動超過這個距離就是捲動。 */
@@ -48,6 +51,7 @@ export function mountOverview(host, { controller, engine, chosen = null, onClose
   if (chosen) selection.replaceWith(chosen)
   const items = new Map() // 頁面編號 → 縮圖的元素與狀態
   let isAlive = true
+  let isFilterChosen = false
 
   const button = (label, run, className = 'button is-plain') =>
     h('button', { type: 'button', class: className, text: label, on: { click: run } })
@@ -58,34 +62,34 @@ export function mountOverview(host, { controller, engine, chosen = null, onClose
 
   const closeButton = button('關閉預覽', () => (selection.isActive ? endSelection() : onClose(null)))
   const title = h('h2', { class: 'overview-title' })
-  const selectButton = button('選取', () => (selection.isActive ? toggleAll() : startSelection()))
+  const selectButton = button('全選', toggleAll)
+  const filterChip = button('只看書籤', () => { isFilterChosen = !isFilterChosen; update() }, 'button export-choice')
   const undo = button('復原', () => quiet(controller.undo()))
   const redo = button('重做', () => quiet(controller.redo()))
   const actions = {
     remove: button('刪除…', () => remove(selectedIds()), 'button is-plain is-danger-text'),
     copy: button('複製', () => duplicate(selectedIds())),
     move: button('移動…', () => move(selectedIds())),
-    style: button('底紋', chooseStyle),
-    paper: button('紙張…', choosePaper),
-    share: button('匯出…', () => exportNotebook(controller, { chosenIds: selectedIds() })),
+    ...(controller.canSendPages && { send: button('送到其他筆記…', send) }),
+    style: button('底紋 ▾', chooseStyle),
+    paper: button('紙張大小…', choosePaper),
+    share: button('匯出與分享…', () => exportNotebook(controller, { chosenIds: selectedIds() })),
   }
   actions.style.setAttribute('aria-haspopup', 'menu')
   const footer = h('div', { class: 'overview-actions', role: 'toolbar', 'aria-label': '選取的頁面' }, ...Object.values(actions))
   const addButton = button('＋ 新增頁面', () => add(ids().at(-1) ?? null), 'page-add')
   const grid = h('div', { class: 'overview-grid' }, addButton)
   const node = h('section', { class: 'overview', role: 'dialog', 'aria-modal': 'true', 'aria-label': '頁面預覽' },
-    h('header', { class: 'overview-bar' }, closeButton, title, selectButton, undo, redo), grid, footer)
+    h('header', { class: 'overview-bar' }, closeButton, title, selectButton, filterChip, undo, redo), grid, footer)
 
-  function startSelection() {
-    selection.replaceWith([])
-    update()
-  }
+  const shown = () => shownPages(controller.state.pages, selection.ids, isFilterChosen)
   function endSelection() {
     selection.close()
     update()
   }
   function toggleAll() {
-    selection.replaceWith(selection.ids.size === ids().length ? [] : ids())
+    const { pages } = shown()
+    selection.replaceWith(selection.ids.size === pages.length ? [] : pages.map((page) => page.id))
     update()
   }
 
@@ -165,6 +169,19 @@ export function mountOverview(host, { controller, engine, chosen = null, onClose
     reveal(pageIds[0])
   }
 
+  async function send() {
+    if (!(await sendPages(controller, selectedIds())) || !isAlive) return
+    selection.close()
+    update()
+  }
+
+  async function addFromTemplate(afterId) {
+    const id = await browseTemplates({ controller, engine, afterId })
+    if (!isAlive || !id) return
+    update()
+    reveal(id)
+  }
+
   async function choosePaper() {
     const ids = selectedIds()
     const papers = controller.state.pages.filter((page) => ids.includes(page.id)).map(paperOf)
@@ -180,15 +197,16 @@ export function mountOverview(host, { controller, engine, chosen = null, onClose
   }
 
   async function openPageMenu(id, anchor) {
-    const number = ids().indexOf(id) + 1
+    const { pages, readOnly: disabled } = controller.state, isBookmarked = Boolean(pageOf(id)?.isBookmarked)
     const run = await openMenu(anchor, [
-      { label: '在後面新增一頁', value: () => add(id) },
-      { label: '複製', value: () => duplicate([id]) },
-      { label: '移動…', value: () => move([id]), disabled: ids().length < 2 },
-      { label: '選取', value: () => { selection.select(id); update() } },
-      null,
-      { label: `刪除第 ${number} 頁…`, value: () => remove([id]), kind: 'danger' },
-    ])
+      { label: isBookmarked ? '移除書籤' : '加上書籤', disabled, value: () => quiet(controller.setBookmarked([id], !isBookmarked)) },
+      { label: '在後面新增一頁', disabled, value: () => add(id) },
+      { label: '在後面用範本新增…', disabled, value: () => addFromTemplate(id) },
+      { label: '存成範本…', disabled, value: () => saveTemplate(controller, id) },
+      // 三星版只能長按選取。鍵盤與螢幕閱讀器不能長按，所以另外放在這裡。
+      !selection.isActive && { label: '選取多頁', value: () => { selection.select(id); update() } },
+      { label: `刪除第 ${pages.findIndex((page) => page.id === id) + 1} 頁…`, disabled, value: () => remove([id]), kind: 'danger' },
+    ].filter(Boolean))
     run?.()
   }
 
@@ -198,12 +216,14 @@ export function mountOverview(host, { controller, engine, chosen = null, onClose
     const canvas = h('canvas', { width: 0, height: 0, 'aria-hidden': 'true' })
     const note = h('span', { class: 'page-note' })
     const mark = h('span', { class: 'page-mark', 'aria-hidden': 'true' })
-    const open = h('button', { type: 'button', class: 'page-open', on: { click: () => press(id) } }, canvas, note, mark)
+    const bookmark = bookmarkIcon()
+    const paper = h('span', { class: 'page-paper' }, canvas, note, bookmark, mark)
+    const open = h('button', { type: 'button', class: 'page-open', on: { click: () => press(id) } }, paper)
     const label = h('span', { class: 'page-label' })
     const more = button('選項', () => openPageMenu(id, more), 'button is-plain page-more')
     more.setAttribute('aria-haspopup', 'menu')
     const item = {
-      id, canvas, note, mark, open, label, more, isVisible: false, drawn: null,
+      id, canvas, note, mark, bookmark, paper, open, label, more, isVisible: false, drawn: null,
       node: h('div', { class: 'page-item' }, open, h('div', { class: 'page-caption' }, label, more)),
     }
     item.node.pageId = id
@@ -263,7 +283,7 @@ export function mountOverview(host, { controller, engine, chosen = null, onClose
   async function drawItem(item) {
     try {
       const [strokes, objects, readyEngine] = await Promise.all([controller.strokesOf(item.id), controller.objectsOf(item.id), engine])
-      const width = Math.round(item.open.clientWidth * Math.min(window.devicePixelRatio, 2))
+      const width = Math.round(item.paper.clientWidth * Math.min(window.devicePixelRatio, 2))
       const style = pageOf(item.id)?.style
       const { drawn } = item
       const isSame = drawn && drawn.width === width && drawn.style === style && samePaper(drawn.paper, paperOf(pageOf(item.id))) &&
@@ -324,7 +344,7 @@ export function mountOverview(host, { controller, engine, chosen = null, onClose
     // 第二根手指代表不是要拖動。
     if (hold) return cancelHold()
     const target = event.target.closest('.page-open')
-    if (!target || event.button !== 0 || controller.state.readOnly) return undefined
+    if (!target || event.button !== 0) return undefined
     hold = {
       id: target.closest('.page-item').pageId, pointerId: event.pointerId, client: event, start: event,
       timer: setTimeout(lift, HOLD_MILLIS), drag: null, isLifted: false, isDropping: false,
@@ -334,6 +354,13 @@ export function mountOverview(host, { controller, engine, chosen = null, onClose
 
   function lift() {
     const item = items.get(hold.id)
+    // 中間有沒有顯示的頁面時，拖動後的位置不明確，所以只能選取。
+    if (shown().isFiltered || controller.state.readOnly) {
+      selection.select(hold.id)
+      hold = null
+      ignoresClick = true
+      return update()
+    }
     // 指標可能剛好已經離開。
     try {
       grid.setPointerCapture(hold.pointerId)
@@ -490,33 +517,38 @@ export function mountOverview(host, { controller, engine, chosen = null, onClose
     const order = ids()
     if (hold && (hold.drag ? hold.drag.pageIds.join() !== order.join() : !order.includes(hold.id))) return cancelHold()
     selection.keepOnly(order)
-    const known = new Set(order)
+    const { pages: listed, isFiltered } = shown()
+    const known = new Set(listed.map((page) => page.id))
     for (const item of [...items.values()]) if (!known.has(item.id)) removeItem(item)
-    pages.forEach((page, index) => {
+    listed.forEach((page, position) => {
+      const index = order.indexOf(page.id)
       let item = items.get(page.id)
       if (!item) items.set(page.id, (item = createItem(page.id)))
-      if (grid.children[index] !== item.node) grid.insertBefore(item.node, grid.children[index])
+      if (grid.children[position] !== item.node) grid.insertBefore(item.node, grid.children[position])
       const isCurrent = page.id === currentPageId
       const isSelected = selection.ids.has(page.id)
-      const paper = paperOf(pages[index])
-      item.open.style.aspectRatio = `${paper.width} / ${paper.height}`
+      fitPaper(item.paper, paperOf(page))
+      item.bookmark.toggleAttribute('hidden', !page.isBookmarked)
       item.label.textContent = `第 ${index + 1} 頁${isCurrent ? '（目前）' : ''}`
-      item.open.setAttribute('aria-label', `第 ${index + 1} 頁${isCurrent ? '，目前這一頁' : ''}`)
+      item.open.setAttribute('aria-label', `第 ${index + 1} 頁${isCurrent ? '，目前這一頁' : ''}${page.isBookmarked ? '，有書籤' : ''}`)
       if (selection.isActive) item.open.setAttribute('aria-pressed', String(isSelected))
       else item.open.removeAttribute('aria-pressed')
       item.node.classList.toggle('is-current', isCurrent)
       item.node.classList.toggle('is-selected', isSelected)
       item.more.setAttribute('aria-label', `第 ${index + 1} 頁的選項`)
-      item.more.hidden = selection.isActive || readOnly
     })
     const count = selection.ids.size
     node.classList.toggle('is-selecting', selection.isActive)
     closeButton.textContent = selection.isActive ? '結束選取' : '關閉預覽'
-    title.textContent = selection.isActive ? `已選 ${count} 頁` : `共 ${pages.length} 頁`
-    selectButton.textContent = !selection.isActive ? '選取' : count === pages.length ? '取消全選' : '全選'
+    title.textContent = selection.isActive ? `已選 ${count} 頁` : `所有頁面（共 ${pages.length} 頁）`
+    selectButton.hidden = !selection.isActive
+    selectButton.textContent = count === listed.length ? '取消全選' : '全選'
+    filterChip.hidden = selection.isActive || !pages.some((page) => page.isBookmarked)
+    filterChip.setAttribute('aria-pressed', String(isFilterChosen))
     undo.disabled = !canUndo
     redo.disabled = !canRedo
-    undo.hidden = redo.hidden = addButton.hidden = readOnly
+    undo.hidden = redo.hidden = readOnly
+    addButton.hidden = readOnly || isFiltered
     footer.hidden = !selection.isActive
     for (const action of Object.values(actions)) action.disabled = count === 0 || (readOnly && action !== actions.share)
     // 選取全部時沒有地方可以移動。

@@ -150,8 +150,8 @@ export function openDialog({ title, body, actions = [], dismissible = true, sign
  * 從 anchor 旁邊打開的選單。沒有選擇時得到 null。
  *
  * @param {Element} anchor
- * @param {({label: string, note?: string（第二行的小字）, value: any, kind?: 'danger', checked?: boolean, disabled?: boolean} | null)[]} items
- *   null 是分隔線；有 checked 的是單選項目。
+ * @param {({label: string, note?: string（第二行的小字）, value: any, kind?: 'danger', checked?: boolean, role?: 'menuitemcheckbox', disabled?: boolean} | null)[]} items
+ *   null 是分隔線；有 checked 的是單選項目，role 是 menuitemcheckbox 時是開關。
  * @returns {Promise<any>}
  */
 export function openMenu(anchor, items, { signal } = {}) {
@@ -176,7 +176,7 @@ export function openMenu(anchor, items, { signal } = {}) {
       button.disabled = item.disabled === true
       if (item.checked === undefined) button.setAttribute('role', 'menuitem')
       else {
-        button.setAttribute('role', 'menuitemradio')
+        button.setAttribute('role', item.role ?? 'menuitemradio')
         button.setAttribute('aria-checked', String(item.checked))
       }
       if (hasMarks) {

@@ -3,7 +3,7 @@
  *
  * Prefs { pen: Style, highlighter: Style, colors: number[12], widths: number[5]（0.001 毫米）, highlighterColors: number[12],
  *   highlighterWidths: number[3], colorCount, widthCount, highlighterColorCount, eraserMode: 'stroke'|'partial', eraserMm, shapes, circuits,
- *   scribble（來回塗掉筆跡）,   text: { format, align }（新的文字框，見 edit/text.js） }
+ *   scribble（來回塗掉筆跡）, ring（手指按住頁面打開環狀選單）,   text: { format, align }（新的文字框，見 edit/text.js） }
  * 工具列只顯示前幾格，其餘的保留，加回來時仍是原本的設定。格子以位置辨認：調整途中可以與別格相同，不可合併。
  */
 import { DEFAULT_STYLE, LINES } from '../../core/pens.js'
@@ -61,6 +61,7 @@ const DEFAULTS = Object.freeze({
   shapes: true,
   circuits: true,
   scribble: true,
+  ring: true,
   text: { format: [...DEFAULT_FORMAT], align: 'left' },
 })
 
@@ -140,6 +141,7 @@ export function loadPrefs(storage) {
     shapes: saved?.shapes !== false,
     circuits: saved?.circuits !== false,
     scribble: saved?.scribble !== false,
+    ring: saved?.ring !== false,
     text: validText(saved?.text),
   }
 }
@@ -165,6 +167,23 @@ export function adjustSlot(prefs, key, index, part) {
   const name = `${key === 'pen' ? '' : 'highlighter'}${'color' in part ? 'Colors' : 'Widths'}`.replace(/^./, (letter) => letter.toLowerCase())
   const [value] = Object.values(part)
   return { ...prefs, [key]: { ...prefs[key], ...part }, [name]: prefs[name].map((it, i) => (i === index ? value : it)) }
+}
+
+const favoriteNames = (key) => (key === 'highlighter' ? ['highlighterColors', 'highlighterColorCount'] : ['colors', 'colorCount'])
+
+/** 這支筆目前的顏色能不能加入工具列：'can'、'has'（已經有了）或 'full'。 */
+export function favoriteState(prefs, key) {
+  const [colors, count] = favoriteNames(key)
+  if (prefs[colors].slice(0, prefs[count]).includes(prefs[key].color)) return 'has'
+  return prefs[count] < COLOR_COUNT_RANGE[1] ? 'can' : 'full'
+}
+
+/** 加在顯示的格子後面並多顯示一格。隱藏的往後移，本來就在隱藏的格子裡時移過來，否則最後一格讓出位置。 */
+export function addFavorite(prefs, key) {
+  if (favoriteState(prefs, key) !== 'can') return prefs
+  const [colors, count] = favoriteNames(key), { color } = prefs[key], shown = prefs[count]
+  const hidden = prefs[colors].slice(shown), found = hidden.indexOf(color)
+  return { ...prefs, [colors]: [...prefs[colors].slice(0, shown), color, ...hidden.toSpliced(found, 1)], [count]: shown + 1 }
 }
 
 /** 橡皮擦目前的工具名稱。 */

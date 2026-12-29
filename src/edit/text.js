@@ -66,6 +66,13 @@ function sliceRuns(runs, from, to) {
 /** 第 index 個字的格式，沒有字時為 null。 */
 export const formatAt = ({ runs }, index) => sliceRuns(runs, index, index + 1)[0]?.slice(1) ?? null;
 
+/** 第 from 到 to 個字的 { size, isBold, isItalic, color }，不一致的那一項是 null。沒有選取時是 format。 */
+export function shownFormat({ runs }, from, to, format) {
+  const formats = from < to ? sliceRuns(runs, from, to).map((run) => run.slice(1)) : [format];
+  const only = (valueOf) => { const values = new Set(formats.map(valueOf)); return values.size === 1 ? [...values][0] : null; };
+  return { size: only(([size]) => size), isBold: only(([, style]) => Boolean(style & BOLD)), isItalic: only(([, style]) => Boolean(style & ITALIC)), color: only(([, , color]) => color) };
+}
+
 /**
  * 內容改成 next，其他字的格式不變。新的字沿用前一個字，在最前面時沿用後一個，完全沒有字時是 format。
  * 只比較前後的文字，所以輸入法選字途中也不會弄亂。

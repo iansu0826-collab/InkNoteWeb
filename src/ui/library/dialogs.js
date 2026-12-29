@@ -1,21 +1,24 @@
 /** 筆記清單的各種對話框。取消時回傳 undefined 或 false。 */
 import { openDialog } from '../dialog.js'
 import { h, icon } from './dom.js'
-import { FOLDER_COLORS, byteLabel, folderColor, isNearlyFull, readOnlyReason } from './model.js'
+import { FOLDER_COLORS, byteLabel, copyNotice, deleteNotice, folderColor, foreverNotice, isNearlyFull, nameOf, readOnlyReason } from './model.js'
+import { paperPicker } from '../editor/paper.js'
+import { paperName } from '../../core/paper.js'
 
 const CANCEL = { label: '取消', kind: 'plain', value: null }
 let lastGroup = 0
 
-/** @returns {Promise<string|undefined>} 去掉頭尾空白的名稱 */
-export async function askName({ title, initial = '', action }, signal) {
+/** text 是名稱上面的說明，extra 是名稱下面的其他選擇。@returns {Promise<string|undefined>} 去掉頭尾空白的名稱 */
+export async function askName({ title, initial = '', action, text, extra }, signal) {
   const input = h('input', { type: 'text', autocomplete: 'off', enterkeyhint: 'done', autofocus: true })
   input.value = initial
   const check = () => input.setCustomValidity(input.value.trim() ? '' : '名稱不可空白')
   input.addEventListener('input', check)
   check()
+  const field = h('label', { class: 'field' }, h('span', { text: '名稱' }), input)
   const answer = openDialog({
     title,
-    body: h('label', { class: 'field' }, h('span', { text: '名稱' }), input),
+    body: h('div', { class: text && 'text-dialog' }, text && h('p', { text }), field, extra),
     actions: [CANCEL, { label: action, kind: 'primary', value: true }],
     signal,
   })
@@ -29,19 +32,83 @@ export async function confirm({ title, text, action }, signal) {
   return (await openDialog({ title, body: h('p', { text }), actions, signal })) === true
 }
 
-/** 要先勾選才能按，不會連點兩下就刪掉。 */
-export async function confirmForever(notebook, wasExported, signal) {
-  const pages = `${notebook.pageCount} 頁與上面的所有筆跡都會刪除，無法救回。`
-  const warning = wasExported ? '匯出過的檔案不受影響。' : '最新的內容還沒有匯出，刪除後就沒有任何副本。'
+/** 平常只顯示目前的紙張，按「更改…」才展開。@returns {Promise<{name: string, paper: object}|undefined>} */
+export async function askNotebook({ initial, paper }, signal) {
+  const picker = paperPicker(paper)
+  const open = h('button', { type: 'button', class: 'button is-plain', text: '更改…', on: { click() {
+    // 鍵盤會擋住選項。
+    document.activeElement?.blur()
+    row.replaceChildren(...picker.nodes)
+    row.classList.add('is-open')
+    row.querySelector('select').focus({ preventScroll: true })
+  } } })
+  const row = h('div', { class: 'notebook-paper paper-dialog' }, h('span', { text: `紙張：${paperName(paper)}` }), open)
+  const name = await askName({ title: '新增筆記', initial, action: '新增', extra: row }, signal)
+  return name === undefined ? undefined : { name, paper: picker.paper() }
+}
+
+/** 永久刪除最近刪除裡的。要先勾選才能按，不會連點兩下就刪掉。isAll 是清空最近刪除。 */
+export async function confirmForever(notebooks, isAll, signal) {
+  const copies = copyNotice(notebooks)
   const body = h(
     'div',
     {},
-    h('p', { text: pages }),
-    h('p', { class: wasExported ? '' : 'library-error', text: warning }),
+    h('p', { text: foreverNotice(notebooks) }),
+    h('p', { class: copies.isMissing ? 'library-error' : '', text: copies.text }),
     h('label', { class: 'choice' }, h('input', { type: 'checkbox', required: true }), '我知道刪除後無法救回'),
   )
+  const title = isAll ? '永久刪除最近刪除裡的全部筆記？' : `永久刪除${nameOf(notebooks, [])}？`
   const actions = [CANCEL, { label: '永久刪除', kind: 'danger', value: true }]
-  return (await openDialog({ title: `永久刪除「${notebook.name}」？`, body, actions, signal })) === true
+  return (await openDialog({ title, body, actions, signal })) === true
+}
+
+/**
+ * 刪除筆記與資料夾的確認。deletesForever 只決定「永久刪除」一開始有沒有勾選。
+ *
+ * @returns {Promise<{withContents: boolean, isForever: boolean}|undefined>}
+ */
+export async function askDelete({ snapshot, notebooks, folders, deletesForever }, signal) {
+  const choice = (label, isOn) => {
+    const input = h('input', { type: 'radio', name: 'delete-folder' })
+    input.checked = isOn
+    return { input, node: h('label', { class: 'choice' }, input, h('span', { text: label })) }
+  }
+  const inside = snapshot.contentsOf(folders).length
+  const keeps = choice('只刪除資料夾，筆記移到上一層', true)
+  const removes = choice(`連同裡面的 ${inside} 本筆記一起刪除（包含子資料夾）`, false)
+  const forever = h('input', { type: 'checkbox' })
+  const notice = h('div', { class: 'delete-notice', 'aria-live': 'polite' })
+  let isChecked = deletesForever
+  let answer
+  const update = () => {
+    const withContents = removes.input.checked
+    // 只刪除資料夾時，沒有筆記可以永久刪除。
+    forever.disabled = !notebooks.length && !withContents
+    forever.checked = isChecked && !forever.disabled
+    const isForever = forever.checked
+    answer = { withContents, isForever }
+    const removed = withContents ? [...notebooks, ...snapshot.contentsOf(folders)] : notebooks
+    const copies = isForever && removed.length ? copyNotice(removed) : null
+    notice.replaceChildren(
+      ...deleteNotice(snapshot, { notebooks, folders, ...answer }).map((text) => h('p', { text })),
+      ...(copies?.isMissing ? [h('p', { class: 'library-error', text: copies.text })] : []),
+    )
+    const dialog = notice.closest('dialog')
+    if (!dialog) return
+    const label = isForever ? '永久刪除' : '刪除'
+    dialog.querySelector('.dialog-title').textContent = `${label}${nameOf(notebooks, folders)}？`
+    dialog.querySelector('.dialog-actions .is-danger').textContent = label
+  }
+  forever.addEventListener('change', () => { isChecked = forever.checked; update() })
+  for (const { input } of [keeps, removes]) input.addEventListener('change', update)
+  const body = h('div', {},
+    ...(folders.length ? [h('div', { role: 'radiogroup', 'aria-label': '資料夾裡的筆記' }, keeps.node, removes.node)] : []),
+    h('label', { class: 'choice' }, forever, h('span', { text: '永久刪除' })),
+    notice)
+  const isDone = openDialog({ title: '刪除', body, actions: [CANCEL, { label: '刪除', kind: 'danger', value: true }], signal })
+  // 標題與按鈕跟著選擇改變。
+  update()
+  return (await isDone) ? answer : undefined
 }
 
 /** 點一下就套用。@returns {Promise<string|null|undefined>} null 是預設的灰色 */
@@ -71,13 +138,13 @@ export async function askColor(folder, signal) {
   return answer?.key
 }
 
-/** @returns {Promise<number|null|undefined>} null 是最上層 */
+/** current 是目前在哪些資料夾（Set）。@returns {Promise<number|null|undefined>} null 是最上層 */
 export async function askTarget({ name, current, targets }, signal) {
   const group = `move-target-${++lastGroup}`
-  let selected = current
+  let selected = current.size === 1 ? [...current][0] : undefined
   const inputs = targets.map(({ folderId }) => {
     const input = h('input', { type: 'radio', name: group })
-    input.checked = folderId === current
+    input.checked = folderId === selected
     input.autofocus = input.checked
     input.addEventListener('change', () => {
       selected = folderId
@@ -85,8 +152,8 @@ export async function askTarget({ name, current, targets }, signal) {
     })
     return input
   })
-  // 沒有換地方時不能按「移動」。
-  const check = () => inputs[0].setCustomValidity(selected === current ? '請選擇別的地方' : '')
+  // 沒有選擇或沒有換地方時不能按「移動」。
+  const check = () => inputs[0].setCustomValidity(selected === undefined || (current.size === 1 && current.has(selected)) ? '請選擇別的地方' : '')
   check()
   const body = h(
     'div',
@@ -101,7 +168,7 @@ export async function askTarget({ name, current, targets }, signal) {
     ),
   )
   const actions = [CANCEL, { label: '移動', kind: 'primary', value: true }]
-  return (await openDialog({ title: `把「${name}」移動到`, body, actions, signal })) ? selected : undefined
+  return (await openDialog({ title: `把${name}移動到`, body, actions, signal })) ? selected : undefined
 }
 
 export const explainReadOnly = (notebook, signal) =>

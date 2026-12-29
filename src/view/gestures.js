@@ -7,12 +7,20 @@ const HOVER_TIMEOUT_MILLIS = 2000;
 /** 接觸範圍超過這個長度就當作手掌。 */
 export const PALM_CONTACT_MM = 15;
 
+/** 單指按住這麼久就是長按。 */
+export const LONG_PRESS_MILLIS = 500;
+/** 剛用過筆的手常常靠著不動，要隔久一點才算長按。 */
+const LONG_PRESS_QUIET_MILLIS = 1500;
+
 /** 判斷現在的手指觸控是不是書寫時靠著的手。pen 是 'touching'、'hovering' 或 'away'。 */
 export class PenGuard {
   #pen = 'away';
   #lastSeen = -Infinity;
 
   onPen(time, pen) { this.#pen = pen; this.#lastSeen = time; }
+
+  /** 多久沒有筆的消息了。 */
+  quietFor(time) { return time - this.#lastSeen; }
 
   ignoresFingers(time) {
     if (this.#pen === 'touching') return true;
@@ -75,6 +83,8 @@ export class FingerGestures {
   #spread = 0;
   #travelled = { x: 0, y: 0 };
   #tracker = new VelocityTracker();
+  /** 可能成為長按的那一指從什麼時候開始，不可能時為 null。 */
+  #pressedAt = null;
 
   constructor(target, { touchSlop, maxVelocity }) { this.#target = target; this.#touchSlop = touchSlop; this.#maxVelocity = maxVelocity; }
 
@@ -103,6 +113,12 @@ export class FingerGestures {
     this.#fingers.set(id, { x, y });
     if (this.#guard.ignoresFingers(time)) this.#ignoreUntilAllUp();
     if (!this.#isIgnoring) this.#restart();
+    this.#pressedAt = !this.#isIgnoring && this.#fingers.size === 1 && this.#guard.quietFor(time) >= LONG_PRESS_QUIET_MILLIS ? time : null;
+  }
+
+  /** 是否已經長按：單指、幾乎沒有移動，途中沒有筆與手掌。 */
+  isLongPress(time) {
+    return this.#pressedAt !== null && !this.#isMoving && !this.#guard.ignoresFingers(time) && time - this.#pressedAt >= LONG_PRESS_MILLIS;
   }
 
   move(id, x, y, time) {
@@ -137,6 +153,7 @@ export class FingerGestures {
   /** isCancelled 是被系統取消，這時沒有慣性。 */
   up(id, time, isCancelled = false) {
     if (!this.#fingers.delete(id)) return;
+    this.#pressedAt = null;
     if (this.#fingers.size) {
       if (!this.#isIgnoring) this.#restart();
       return;
@@ -168,6 +185,7 @@ export class FingerGestures {
 
   #ignoreUntilAllUp() {
     this.#isIgnoring = true;
+    this.#pressedAt = null;
     this.#target.stopFling();
     if (this.#isMoving) this.#target.settle();
     this.#isMoving = false;

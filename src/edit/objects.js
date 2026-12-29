@@ -1,12 +1,17 @@
 // 放在頁面上的圖片（PageObject.kt、ObjectGeometry.kt、ObjectCrop.kt、ObjectPainter.kt 的計算）。不碰 DOM。
 //
-// PageObject { id, kind:'image'|'text'|'pdf', fileId, text?, pdfPage?, order, x, y, width, height, radians, crop:{left,top,right,bottom}, createdAt }
+// PageObject { id, kind:'image'|'text'|'pdf', fileId, text?, pdfPage?, order, x, y, width, height, radians, crop:{left,top,right,bottom}, createdAt, isLocked? }
 //   不可變。畫在筆跡下面、底紋上面。x、y 是中心，寬高是旋轉之前、裁切之後看得到的部分，都是頁面單位；
 //   radians 在畫面上是順時針；crop 是看得到的部分佔整張圖片的範圍，0 到 1。order 大的在上面，相同時編號大的在上面。
 //   PDF 的一頁當成物件時，fileId 是 PDF 的編號，pdfPage 由 0 開始。
 //   文字框的 fileId 是 null，text 是存檔的字串（edit/text.js），crop 一定是整張。
 import { A4 } from '../core/paper.js';
 import { scaledText, textScaleLimits } from './text.js';
+
+/** 鎖定或解除鎖定的筆跡或物件，只影響操作。沒有鎖定時不留下欄位。 */
+export function withLock({ isLocked: _, ...it }, isLocked) {
+  return isLocked ? { ...it, isLocked } : it;
+}
 
 export const FULL_CROP = Object.freeze({ left: 0, top: 0, right: 1, bottom: 1 });
 /** 最長的一邊至少 5 毫米，再小就很難抓住。裁切後每一邊也至少這麼長。 */

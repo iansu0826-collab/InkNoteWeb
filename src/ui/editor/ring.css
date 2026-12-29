@@ -1,0 +1,46 @@
+/* 環狀選單。固定深色，與下排工具列一樣，不隨深色模式改變。 */
+.ring-cover {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  overflow: hidden;
+  outline: none;
+  color-scheme: dark;
+  color: #f3f3f3;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.ring-cover .editor-panel { color-scheme: light dark; }
+.ring { position: absolute; width: 0; height: 0; }
+.ring > *, .ring-button { position: absolute; }
+.ring-disc { left: -120px; top: -120px; width: 240px; height: 240px; border-radius: 50%; background: #252527; box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.18), var(--shadow); pointer-events: none; }
+.ring-drawing, .ring-slide { left: -180px; top: -180px; width: 360px; height: 360px; pointer-events: none; }
+.ring-slide[hidden] { display: none; }
+.ring-hit { fill: none; stroke: transparent; pointer-events: stroke; outline: none; }
+.ring-hit:focus-visible { stroke: rgb(255 255 255 / 0.15); }
+.ring-button, .ring-center { display: block; padding: 0; border-radius: 50%; }
+.ring-button { translate: -50% -50%; }
+.ring-look { display: block; width: 100%; height: 100%; pointer-events: none; }
+.ring-face { position: relative; display: grid; place-items: center; width: 100%; height: 100%; }
+.ring-face::before { content: ""; position: absolute; inset: 3px; z-index: -1; border: 2px solid transparent; border-radius: 50%; }
+.ring-face { isolation: isolate; }
+.ring-face.is-on::before, .is-lit .ring-face::before, .ring-button:active .ring-face::before { background: #5b5b5b; }
+.ring-face.is-chosen::before { border-color: #87cff9; }
+.ring-button:disabled { opacity: 1; }
+.ring-button:disabled .ring-face { opacity: 0.35; }
+.ring-face .icon { width: 24px; height: 24px; }
+.ring-number { font-size: 0.875rem; font-weight: 500; }
+/* 像畫在紙上，黑筆才看得見。 */
+.ring-dot { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: #fff; }
+.ring-dot span { border-radius: 50%; }
+.ring-dot .is-empty { border: 1.5px solid #444; }
+.ring-center { left: -66px; top: -66px; width: 132px; height: 132px; }
+.ring-center[hidden], .ring-palette[hidden] { display: none; }
+.ring-picture { position: relative; display: grid; place-items: center; overflow: hidden; border-radius: 50%; background: #1a1a1c; }
+.ring-picture > .icon { width: 56px; height: 56px; }
+.ring-pen { width: 132px; height: 132px; }
+.ring-text { position: absolute; bottom: 14px; left: 0; right: 0; color: #111; font-size: 0.875rem; font-weight: 500; text-align: center; }
+.ring-preview { position: relative; width: 116px; height: 116px; overflow: hidden; border-radius: 50%; background: #fff; }
+.ring-preview .ring-text { bottom: 16px; }
+.ring > .ring-palette { position: absolute; left: -58px; top: -58px; width: 116px; height: 116px; margin: 0; box-shadow: 0 0 0 8px #1a1a1c; }

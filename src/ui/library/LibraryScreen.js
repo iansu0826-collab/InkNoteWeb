@@ -1,17 +1,25 @@
 /** 所有的筆記與資料夾。判斷都在 model.js。 */
 import { hideToast, openDialog, openMenu, toast } from '../dialog.js'
 import {
-  askColor, askName, askTarget, confirm, confirmForever, explainInstall, explainReadOnly, explainStorage,
+  askColor, askDelete, askName, askNotebook, askTarget, confirmForever, explainInstall, explainReadOnly, explainStorage,
 } from './dialogs.js'
-import { h, icon, onLongPress } from './dom.js'
+import { h, icon } from './dom.js'
 import { MOTION, play } from '../motion.js'
+import { createBackupFlow, lastBackupLabel } from './backup.js'
+import { isBackup } from '../../format/backup.js'
 import {
-  LibrarySnapshot, canReread, dateLabel, exportState, folderColor, folderSummary, missingLabel, newNotebookName, pageLabel, reasonOf,
-  searchLibrary, shownNotebooks, storageState, topNotice,
+  LibrarySnapshot, canReread, dateLabel, exportState, folderColor, folderSummary, missingLabel, nameOf, newNotebookName, pageLabel, reasonOf,
+  shownNotebooks, storageState, topNotice,
 } from './model.js'
 import { loadPreferences, loadView, savePreferences, saveView } from './preferences.js'
+import { attachSwipe } from './swipe.js'
 import { Thumbnails } from './thumbnails.js'
-import { decodeText } from '../../edit/text.js'
+import { PageSelection } from '../editor/pageDrag.js'
+import { A4 } from '../../core/paper.js'
+import { SearchContent } from './search-content.js'
+import { mountSearch } from './search-view.js'
+import { pageTexts } from '../../pdf/read.js'
+import { PdfTexts } from '../../pdf/text-cache.js'
 import { isAppleTouch, isStandalone } from '../../app/storage.js'
 
 /** 按了安裝教學的「稍後」。只記在這一次，從筆記回到清單時也不再顯示。 */
@@ -20,11 +28,14 @@ let installSnoozedAt
 /** 很快完成的不顯示進度，畫面才不會閃爍。 */
 const BUSY_DELAY_MILLIS = 300
 /** 只限定副檔名的話，iPad 會把不認得的檔案變成不能選。 */
-const ARCHIVE_TYPES = '.inknote,.goodnotes,application/zip,application/octet-stream'
+const ARCHIVE_TYPES = '.inknote,.inkbackup,.goodnotes,application/zip,application/octet-stream'
 /** 橫向而且夠寬時側邊欄把清單往右推，其他時候蓋在清單上。 */
 const WIDE = '(min-width: 840px) and (orientation: landscape)'
 /** 換資料夾時從多遠的地方滑入。 */
 const ENTER_SHIFT = 48
+/** 可以選取的項目，data-key 是 notebook-編號 或 folder-編號。 */
+const ITEMS = '.cover, .folder-open'
+const SECTION_NAMES = { all: '所有筆記', favorites: '最愛', recent: '最近打開', trash: '最近刪除' }
 /** 展開後的側邊欄比一排圖示寬多少，與 library.css 相同。 */
 const PUSHED = 330 - 84
 
@@ -32,16 +43,17 @@ const PUSHED = 330 - 84
  * @param {HTMLElement} host
  * @param {object} options
  * @param options.store
- * @param {(notebookId: number) => any} options.onOpen
+ * @param {(notebookId: number, pageId?: number) => any} options.onOpen 沒有 pageId 時是上次的那一頁。
  * @param {(file: File, folderId: number|null) => Promise<Notebook & {report?: string}>} options.onImport
  * @param {(notebookId: number) => Promise<Notebook|null>} options.onReread 重新讀取原檔。正在別的畫面打開時為 null。
  * @param {(notebookId: number) => Promise<any>} options.onExport
  * @param {object | (() => Promise<object>)} [options.storageStatus] 給函式時，回到畫面會重新查詢。
  * @param [options.engine] 有給才畫第一頁的縮圖，可以是 Promise。
  * @param [options.updates] boot.js 的 inkNoteUpdate。
+ * @param [options.backups] createLibraryBackup 的結果，見 ./backup.js。
  * @returns 關閉時的 destroy({ keepsNode })，以及打開與離開筆記的動畫要用的 node、opening、whenReady 與 cardOf，見 ../transition.js。
  */
-export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport, storageStatus, engine, updates }) {
+export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport, storageStatus, engine, updates, backups }) {
   const preferences = loadPreferences()
   const view = loadView()
   const thumbnails = engine ? new Thumbnails(store, engine) : null
@@ -66,9 +78,11 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
   let tapped = null
   let isListed = () => {}
   const listed = new Promise((resolve) => { isListed = resolve })
-  /** 搜尋途中才有：{ input, texts }。輸入欄位不可重建，否則注音選字會中斷。 */
+  /** 搜尋途中才有，見 search-view.js。輸入欄位不可重建，否則注音選字會中斷。 */
   let search = null
   const exporting = new Set()
+  /** 多選中的項目，內容是 data-key。換到別的地方時結束。 */
+  const selection = new PageSelection()
   let isUpdateSnoozed = false
 
   const sidebar = h('nav', { class: 'library-sidebar', 'aria-label': '側邊欄' })
@@ -93,12 +107,15 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
   })
   const root = h('div', { class: 'library' }, rail, sidebar, main, scrim, progress, picker)
 
+  const backupFlow = backups && createBackupFlow({ backups, change: (action) => change('清單無法讀取', action), signal })
+
   // ---- 資料 ----
 
   const path = () => snapshot?.pathTo(view.folderId) ?? []
   const currentFolderId = () => path().at(-1)?.id ?? null
   /** 不在資料夾裡時，新增與匯入都放在最上層。 */
   const targetFolderId = () => (view.section === 'folders' ? currentFolderId() : null)
+  const shownFolders = () => (view.section === 'folders' ? snapshot.foldersIn(currentFolderId()) : [])
   const shown = () => shownNotebooks(snapshot, { ...view, sort: preferences.sort, folderId: currentFolderId() }, Date.now())
 
   async function reload() {
@@ -154,7 +171,10 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     clearTimeout(busyTimer)
     busyTimer = 0
     progress.hidden = true
+    showProgress('處理中…')
   }
+
+  const showProgress = (text) => { progress.firstChild.textContent = text }
 
   async function refreshStatus() {
     if (typeof storageStatus !== 'function') return
@@ -169,8 +189,9 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
 
   // ---- 操作 ----
 
-  function openNotebook(notebook, isTapped = false) {
+  function openNotebook(notebook, isTapped = false, pageId = undefined) {
     if (isOpening) return
+    search?.state.pause()
     isOpening = true
     tapped = isTapped ? notebook.id : null
     // 排隊的期間可能已經刪除了。
@@ -182,8 +203,12 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
         folderIds: (snapshot?.pathTo(found.folderId) ?? []).map(({ id }) => id),
       }
       savePreferences(preferences)
-      await onOpen(found.id)
-    }).finally(() => { isOpening = false })
+      await onOpen(found.id, pageId)
+    }).finally(() => {
+      isOpening = false
+      // 沒有打開。
+      if (!signal.aborted) search?.state.reload()
+    })
   }
 
   async function createNotebook() {
@@ -191,10 +216,12 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     // 以按下的當時所在的資料夾為準。
     const folderId = targetFolderId()
     const initial = newNotebookName(shown().map(({ name }) => name), Date.now())
-    const name = await askName({ title: '新增筆記', initial, action: '新增' }, signal)
-    if (name === undefined) return
+    const chosen = await askNotebook({ initial, paper: preferences.notebookPaper ?? A4 }, signal)
+    if (chosen === undefined) return
+    preferences.notebookPaper = chosen.paper
+    savePreferences(preferences)
     let created = null
-    await change('筆記沒有建立', async () => { created = await store.createNotebook({ name, folderId }) })
+    await change('筆記沒有建立', async () => { created = await store.createNotebook({ ...chosen, folderId }) })
     if (created) openNotebook(created)
   }
 
@@ -205,11 +232,17 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
   }
 
   async function importPicked() {
-    const files = [...picker.files]
+    const picked = [...picker.files], files = [], saved = []
     const folderId = targetFolderId()
     // 清空後才能再選同一個檔案。
     picker.value = ''
-    if (!files.length) return
+    // 讀不到的留給匯入說明原因。
+    for (const file of picked) (backupFlow && await isBackup(file).catch(() => false) ? saved : files).push(file)
+    if (files.length) await importFiles(files, folderId)
+    for (const file of saved) await backupFlow.restore(file)
+  }
+
+  async function importFiles(files, folderId) {
     const failures = []
     const reports = []
     let viewOnly = 0
@@ -269,22 +302,76 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     else toast(updated.readOnly ? `仍然只能看：${missingLabel(updated)}` : '現在可以編輯了')
   }
 
-  async function moveNotebook({ id, name, folderId }) {
-    const current = snapshot.pathTo(folderId).at(-1)?.id ?? null
-    const target = await askTarget({ name, current, targets: snapshot.moveTargets() }, signal)
-    if (target !== undefined) change('筆記沒有移動', () => store.moveNotebook(id, target))
+  /** 資料夾已經不在的，清單上顯示在最上層。 */
+  const placeOf = (folderId) => snapshot.pathTo(folderId).at(-1)?.id ?? null
+  const idsOf = (items) => items.map(({ id }) => id)
+
+  async function move(notebooks, folders) {
+    const current = new Set([...notebooks.map((it) => placeOf(it.folderId)), ...folders.map((it) => placeOf(it.parentId))])
+    const folderIds = idsOf(folders)
+    const target = await askTarget({ name: nameOf(notebooks, folders), current, targets: snapshot.moveTargets(...folderIds) }, signal)
+    if (target === undefined) return
+    endSelection()
+    change('沒有移動', () => store.moveItems({ notebookIds: idsOf(notebooks), folderIds, folderId: target }))
   }
 
-  async function trashNotebook({ id }) {
-    if (!(await change('筆記沒有刪除', () => store.trashNotebook(id))) || signal.aborted) return
-    toast('已移到最近刪除', { action: '復原', onAction: () => restoreNotebook({ id }) })
+  function setFavorite(notebooks, isFavorite) {
+    endSelection()
+    change('最愛沒有更改', () => store.setFavorite(idsOf(notebooks), isFavorite))
   }
 
-  const restoreNotebook = ({ id }) => change('筆記沒有放回', () => store.restoreNotebook(id))
+  async function remove(notebooks, folders) {
+    const answer = await askDelete({ snapshot, notebooks, folders, deletesForever: preferences.deletesForever === true }, signal)
+    if (!answer) return
+    endSelection()
+    const removal = { notebookIds: idsOf(notebooks), folderIds: idsOf(folders), withContents: answer.withContents }
+    let failures = [], trashed = []
+    const isDone = await change('沒有刪除', async () => {
+      trashed = await store.removeItems(removal)
+      if (answer.isForever) failures = await deleteEach(trashed)
+    })
+    showFailures(failures)
+    // 資料夾沒有辦法復原，所以只有筆記時才提供。
+    if (isDone && !answer.isForever && !folders.length && !signal.aborted) {
+      toast('已移到最近刪除', { action: '復原', onAction: () => restore(trashed) })
+    }
+  }
 
-  async function deleteForever(notebook) {
-    const hasCopy = notebook.exportedAt != null && notebook.exportedRevision === notebook.revision
-    if (await confirmForever(notebook, hasCopy, signal)) change('筆記沒有刪除', () => store.deleteForever(notebook.id))
+  function restore(ids) {
+    endSelection()
+    return change('沒有放回', () => store.restoreNotebooks(ids))
+  }
+
+  /** 逐本永久刪除，一本失敗時其他的照樣刪除。回傳失敗的 { id, error }。 */
+  async function deleteEach(ids) {
+    const failures = []
+    for (const [index, id] of ids.entries()) {
+      // 離開清單後不再繼續，剩下的還在最近刪除。
+      if (signal.aborted) break
+      showProgress(ids.length > 1 ? `正在永久刪除，第 ${index + 1} 本，共 ${ids.length} 本…` : '正在永久刪除…')
+      try {
+        await store.deleteForever(id)
+      } catch (error) {
+        console.error('筆記沒有永久刪除', error)
+        failures.push({ id, error })
+      }
+    }
+    return failures
+  }
+
+  function showFailures(failures) {
+    if (!failures.length) return
+    const names = failures.map(({ id }) => `「${snapshot?.notebooks.find((it) => it.id === id)?.name ?? '未命名'}」`).join('')
+    message = `沒有全部刪除，${names}還在最近刪除裡，沒有永久刪除。${reasonOf(failures[0].error)}`
+    render()
+  }
+
+  async function deleteForever(notebooks, isAll = false) {
+    if (!(await confirmForever(notebooks, isAll, signal))) return
+    endSelection()
+    let failures = []
+    await change('沒有全部刪除', async () => { failures = await deleteEach(idsOf(notebooks)) })
+    showFailures(failures)
   }
 
   async function renameFolder({ id, name: initial }) {
@@ -297,23 +384,54 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     if (color !== undefined && color !== folder.color) change('顏色沒有更改', () => store.setFolderColor(folder.id, color))
   }
 
-  async function moveFolder({ id, name, parentId }) {
-    const current = snapshot.pathTo(parentId).at(-1)?.id ?? null
-    const target = await askTarget({ name, current, targets: snapshot.moveTargets(id) }, signal)
-    if (target !== undefined) change('資料夾沒有移動', () => store.moveFolder(id, target))
+  // ---- 多選 ----
+
+  /** 可以選取的，順序與畫面相同。 */
+  const selectable = () => (snapshot && !search ? [...shownFolders().map(({ id }) => `folder-${id}`), ...shown().map(({ id }) => `notebook-${id}`)] : [])
+  const selectedNotebooks = () => shown().filter(({ id }) => selection.ids.has(`notebook-${id}`))
+  const selectedFolders = () => shownFolders().filter(({ id }) => selection.ids.has(`folder-${id}`))
+
+  /** 有多選中的就結束，不重畫沒有改變的畫面。 */
+  function endSelection() {
+    if (!selection.isActive) return
+    selection.close()
+    render()
   }
 
-  async function deleteFolder({ id, name }) {
-    const text = '裡面的筆記與資料夾不會刪除，會移到上一層。'
-    if (await confirm({ title: `刪除資料夾「${name}」？`, text, action: '刪除' }, signal)) {
-      change('資料夾沒有刪除', () => store.deleteFolder(id))
+  function toggle(key) {
+    selection.toggle(key)
+    showSelection()
+  }
+
+  /** 只更新樣式，不重建清單，滑動的手勢才不會中斷。 */
+  function showSelection() {
+    root.classList.toggle('is-selecting', selection.isActive)
+    createButton.hidden = !snapshot || search !== null || view.section === 'trash' || selection.isActive
+    renderBar()
+    for (const item of list.querySelectorAll(ITEMS)) {
+      if (selection.isActive) item.setAttribute('aria-pressed', String(selection.ids.has(item.dataset.key)))
+      else item.removeAttribute('aria-pressed')
     }
   }
+
+  const swipe = attachSwipe(scroller, selection, {
+    items: ITEMS,
+    canSelect: () => !search,
+    onMenu(key) {
+      if (selection.isActive) return toggle(key)
+      const [kind, id] = key.split('-')
+      list.querySelector(`[data-key="${kind === 'folder' ? 'folder-more' : 'more'}-${id}"]`)?.click()
+    },
+    onChange: showSelection,
+    onEnd: render,
+    signal,
+  })
 
   // ---- 換地方 ----
 
   function show(section, { folderId = view.folderId, onlyDue = false } = {}) {
-    search = null
+    endSearch()
+    selection.close()
     Object.assign(view, { section, folderId, onlyDue })
     isOverlayOpen = false
     // 目前的資料夾在側邊欄一定要看得到。
@@ -362,28 +480,34 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
 
   const DANGER = { kind: 'danger' }
 
+  const selectItem = (key) => (search ? [] : [['選取多個', () => { selection.select(key); render() }]])
+
   const notebookMenu = (notebook) => [
+    [notebook.isFavorite ? '從最愛移除' : '加入最愛', () => setFavorite([notebook], !notebook.isFavorite)],
     ['重新命名…', () => renameNotebook(notebook)],
-    ['移動到…', () => moveNotebook(notebook)],
+    ['移動到…', () => move([notebook], [])],
     ['匯出與分享…', () => exportNotebook(notebook), { note: exportState(notebook, Date.now()).label }],
     ...(notebook.readOnly ? [['為什麼只能看？', () => explainReadOnly(notebook, signal)]] : []),
     ...(canReread(notebook) ? [['重新讀取原檔', () => rereadNotebook(notebook)]] : []),
+    ...selectItem(`notebook-${notebook.id}`),
     null,
-    ['刪除', () => trashNotebook(notebook), DANGER],
+    ['刪除…', () => remove([notebook], []), DANGER],
   ]
 
   const trashMenu = (notebook) => [
-    ['放回', () => restoreNotebook(notebook)],
+    ['放回', () => restore([notebook.id])],
+    ...selectItem(`notebook-${notebook.id}`),
     null,
-    ['永久刪除…', () => deleteForever(notebook), DANGER],
+    ['永久刪除…', () => deleteForever([notebook]), DANGER],
   ]
 
   const folderMenu = (folder) => [
     ['重新命名…', () => renameFolder(folder)],
     ['顏色…', () => colorFolder(folder)],
-    ['移動到…', () => moveFolder(folder)],
+    ['移動到…', () => move([], [folder])],
+    ...selectItem(`folder-${folder.id}`),
     null,
-    ['刪除資料夾…', () => deleteFolder(folder), DANGER],
+    ['刪除資料夾…', () => remove([], [folder]), DANGER],
   ]
 
   function renderUpdate() {
@@ -437,9 +561,22 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     return [
       ...(view.section === 'folders' ? [['新增資料夾…', createFolder]] : []),
       ['匯入筆記檔或 Goodnotes…', () => picker.click()],
+      ...(backupFlow ? [
+        null,
+        ['備份全部筆記…', backupFlow.start, { note: lastBackupLabel() }],
+        ['從檔案還原…', () => picker.click()],
+      ] : []),
       null,
-      ['依最近修改排序', sort('modified'), { checked: preferences.sort === 'modified' }],
-      ['依名稱排序', sort('name'), { checked: preferences.sort === 'name' }],
+      ['預設永久刪除', () => {
+        preferences.deletesForever = !preferences.deletesForever
+        savePreferences(preferences)
+      }, { checked: preferences.deletesForever === true, role: 'menuitemcheckbox' }],
+      // 最近打開的固定依時間排列。
+      ...(view.section === 'recent' ? [] : [
+        null,
+        ['依最近修改排序', sort('modified'), { checked: preferences.sort === 'modified' }],
+        ['依名稱排序', sort('name'), { checked: preferences.sort === 'name' }],
+      ]),
       ...(isStandalone() ? [] : [null, ['安裝教學', showInstall]]),
       ...(updates?.check ? [null, ['檢查更新', checkUpdate]] : []),
     ]
@@ -460,6 +597,10 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
   /** 重畫整個畫面，捲動位置與焦點不變。 */
   function render() {
     if (signal.aborted) return
+    // 按著選取時不可重建清單，放開後會再畫一次。
+    if (swipe.isHolding) return
+    // 選取後可能因為別的原因消失，所以只算還在的。
+    selection.keepOnly(selectable())
     const hadFocus = root.contains(document.activeElement)
     const key = hadFocus ? document.activeElement.dataset.key : null
     const isPushed = wide.matches && view.isSidebarOpen
@@ -474,12 +615,11 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
 
     renderRail()
     renderSidebar()
-    renderBar()
     renderNotice()
     renderUpdate()
     renderList()
     renderWarnings()
-    createButton.hidden = !snapshot || search !== null || view.section === 'trash'
+    showSelection()
     sidebar.inert = !isPushed && !isOverlayOpen
     rail.inert = isPushed || isOverlayOpen
     main.inert = isOverlayOpen
@@ -490,7 +630,7 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
         // 回到上層時從左邊，其他都從右邊。
         const isAbove = lastPlace.section === place.section && place.depth < lastPlace.depth
         play(scroller, [{ opacity: 0, transform: `translateX(${isAbove ? -ENTER_SHIFT : ENTER_SHIFT}px)` }, { opacity: 1, transform: 'none' }], MOTION.MOVE)
-      } else scroller.scrollTop = view.scrollTop
+      } else if (!search) scroller.scrollTop = view.scrollTop
       lastPlace = place
     }
     if (cards) moveCards(cards)
@@ -551,6 +691,8 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     rail.replaceChildren(
       iconButton('menu', '展開側邊欄', 'menu', toggleSidebar),
       item('notes', '所有筆記', 'all', () => show('all')),
+      item('star', '最愛', 'favorites', () => show('favorites')),
+      item('recent', '最近打開', 'recent', () => show('recent')),
       item('trash', '最近刪除', 'trash', () => show('trash')),
       h('hr', { class: 'dotted' }),
       item('folder', '資料夾', 'folders', () => openFolder(null)),
@@ -598,6 +740,8 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
         'ul',
         {},
         sideRow({ key: 'all', name: 'notes', text: '所有筆記', count: snapshot?.active.length, isSelected: view.section === 'all', run: () => show('all') }),
+        sideRow({ key: 'favorites', name: 'star', text: '最愛', count: snapshot?.favorites.length, isSelected: view.section === 'favorites', run: () => show('favorites') }),
+        sideRow({ key: 'recent', name: 'recent', text: '最近打開', count: snapshot?.recent().length, isSelected: view.section === 'recent', run: () => show('recent') }),
         sideRow({ key: 'trash', name: 'trash', text: '最近刪除', count: snapshot?.trashed.length, isSelected: view.section === 'trash', run: () => show('trash') }),
       ),
       h('hr', { class: 'dotted' }),
@@ -628,37 +772,51 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     )
   }
 
-  function openSearch() {
-    const input = h('input', {
-      type: 'search', class: 'search-input', 'aria-label': '搜尋名稱與打字的內容', placeholder: '搜尋名稱與打字的內容',
-      autocomplete: 'off', enterkeyhint: 'search', 'data-key': 'search-input', on: { input: renderList },
+  /** saved 是從筆記回來時，離開前的搜尋。 */
+  function openSearch(saved = null) {
+    selection.close()
+    if (!saved) view.scrollTop = scroller.scrollTop
+    search = mountSearch({
+      scroller, saved, onFolder: openFolder, onNotebook: (notebook, pageId) => openNotebook(notebook, false, pageId),
+      read: async () => {
+        const [content, pages] = await Promise.all([store.library(), store.texts()])
+        return new SearchContent(new LibrarySnapshot(content), pages)
+      },
+      texts: new PdfTexts({
+        indexedDB,
+        async *read(fileId, pages, signal) {
+          const file = await store.file(fileId)
+          if (file) yield* pageTexts(file.bytes, pages, { signal })
+        },
+      }),
     })
-    const opened = search = { input, texts: new Map() }
     render()
-    input.focus()
-    store.texts().then((rows) => {
-      for (const { notebookId, text } of rows) {
-        try { opened.texts.set(notebookId, `${opened.texts.get(notebookId) ?? ''}\n${decodeText(text).text}`) } catch { /* 讀不懂的不能搜尋 */ }
-      }
-      if (search === opened) renderList()
-    }).catch((error) => console.warn('打字的內容無法搜尋', error))
+    // 從筆記回來時不跳出鍵盤。
+    if (!saved) search.input.focus()
+  }
+
+  function endSearch() {
+    search?.state.pause()
+    search = null
   }
 
   function closeSearch() {
-    search = null
+    endSearch()
     render()
+    scroller.scrollTop = view.scrollTop
   }
 
   function renderBar() {
     if (search) {
-      if (!bar.contains(search.input)) bar.replaceChildren(iconButton('back', '離開搜尋', 'search-back', closeSearch), search.input)
+      if (!bar.contains(search.input)) bar.replaceChildren(iconButton('back', '離開搜尋', 'search-back', closeSearch), ...search.bar)
       return
     }
+    if (selection.isActive) return renderSelectionBar()
     const crumbs = h('nav', { class: 'crumbs', 'aria-label': '目前位置' })
     const places =
       view.section === 'folders'
         ? [{ id: null, name: '資料夾' }, ...path()]
-        : [{ name: view.section === 'all' ? '所有筆記' : '最近刪除' }]
+        : [{ name: SECTION_NAMES[view.section] }]
     places.forEach(({ id, name }, index) => {
       if (index === places.length - 1) crumbs.append(h('h1', { class: 'crumb', text: name }))
       else {
@@ -671,17 +829,48 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     bar.replaceChildren(
       h('span', { class: 'bar-menu' }, iconButton('menu', '展開側邊欄', 'bar-menu', toggleSidebar)),
       crumbs,
-      ...(snapshot ? [iconButton('search', '搜尋', 'search', openSearch)] : []),
+      ...(snapshot ? [iconButton('search', '搜尋', 'search', () => openSearch())] : []),
       ...(snapshot && view.section !== 'trash'
         ? [iconButton('more', '更多', 'more', (event) => choose(event.currentTarget, moreMenu()), { 'aria-haspopup': 'menu' })]
+        : []),
+      ...(snapshot?.trashed.length && view.section === 'trash'
+        ? [textButton('全部永久刪除…', 'delete-all', () => deleteForever(snapshot.trashed, true), 'button is-plain is-danger-text')]
         : []),
     )
     // 層數很多時要看得到目前這一層。
     crumbs.scrollLeft = crumbs.scrollWidth
   }
 
-  const textButton = (text, key, run, className = 'button') =>
-    h('button', { type: 'button', class: className, 'data-key': key, text, on: { click: run } })
+  const textButton = (text, key, run, className = 'button', props = {}) =>
+    h('button', { type: 'button', class: className, 'data-key': key, text, on: { click: run }, ...props })
+
+  /** 多選時取代清單的頂列。 */
+  function renderSelectionBar() {
+    const notebooks = selectedNotebooks(), folders = selectedFolders(), all = selectable()
+    const count = notebooks.length + folders.length, isAll = count === all.length
+    const isFavorite = notebooks.length > 0 && notebooks.every((it) => it.isFavorite)
+    const action = (text, key, run, isOn, isDanger) =>
+      textButton(text, key, run, `button is-plain${isDanger ? ' is-danger-text' : ''}`, { disabled: !isOn })
+    bar.replaceChildren(h('div', { class: 'selection-bar', role: 'group', 'aria-label': '多選' },
+      h('div', {},
+        textButton('結束選取', 'select-end', endSelection, 'button is-plain'),
+        h('span', { class: 'selection-count', role: 'status', text: `已選 ${count} 項` }),
+        textButton(isAll ? '取消全選' : '全選', 'select-all', () => {
+          selection.replaceWith(isAll ? [] : all)
+          render()
+        }, 'button is-plain')),
+      h('div', {}, ...(view.section === 'trash'
+        ? [
+          action('放回', 'select-restore', () => restore(idsOf(notebooks)), count > 0),
+          action('永久刪除…', 'select-delete', () => deleteForever(notebooks), count > 0, true),
+        ]
+        : [
+          action('移動到…', 'select-move', () => move(notebooks, folders), count > 0),
+          // 資料夾沒有最愛。
+          action(isFavorite ? '從最愛移除' : '加入最愛', 'select-favorite', () => setFavorite(notebooks, !isFavorite), notebooks.length > 0),
+          action('刪除…', 'select-delete', () => remove(notebooks, folders), count > 0, true),
+        ]))))
+  }
 
   function renderNotice() {
     notice.replaceChildren()
@@ -724,14 +913,15 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
       'button',
       {
         type: 'button', class: 'folder-open', 'data-key': `folder-${folder.id}`,
-        'aria-label': `資料夾「${folder.name}」，${summary}`, on: { click: () => openFolder(folder.id) },
+        'aria-label': `資料夾「${folder.name}」，${summary}`,
+        on: { click: () => (selection.isActive ? toggle(`folder-${folder.id}`) : openFolder(folder.id)) },
       },
       h('span', { class: 'folder-paper' }),
       h('span', { class: 'folder-front' },
         h('span', { class: 'folder-count', text: `${count}` }),
         h('span', { class: 'folder-name', text: folder.name })),
+      h('span', { class: 'select-mark' }),
     )
-    onLongPress(open, () => choose(more, folderMenu(folder)))
     return h('li', { class: 'folder-card', style: { '--folder': folderColor(folder.color) } }, open, more)
   }
 
@@ -742,23 +932,27 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     const { isDue, label } = exportState(notebook, now)
     const detail = isTrash
       ? `${dateLabel(notebook.deletedAt, now)}刪除・${pageLabel(notebook.pageCount)}`
-      : `${dateLabel(notebook.modifiedAt, now)}・${pageLabel(notebook.pageCount)}`
+      : `${notebook.isFavorite ? '最愛・' : ''}${dateLabel(notebook.modifiedAt, now)}・${pageLabel(notebook.pageCount)}`
     // 還沒有副本的才說明，其他的在選單裡看得到。
     const notice = exporting.has(notebook.id) ? '正在匯出…' : isDue && !isTrash ? label : null
     const picture = h('span', { class: 'cover-picture' }, icon('notes'))
     // 最近刪除的不能打開，點一下也是打開選單。
-    const run = () => (isTrash ? choose(more, menu) : openNotebook(notebook, true))
+    const run = () => {
+      if (selection.isActive) toggle(`notebook-${notebook.id}`)
+      else if (isTrash) choose(more, menu)
+      else openNotebook(notebook, true)
+    }
     const cover = h(
       'button',
       {
         type: 'button', class: 'cover', 'data-key': `notebook-${notebook.id}`,
-        'aria-label': `${isTrash ? '選項' : '打開'}「${notebook.name}」${notebook.readOnly ? '，只能看' : ''}`,
-        'aria-haspopup': isTrash ? 'menu' : null, on: { click: run },
+        'aria-label': `${selection.isActive ? '選取' : isTrash ? '選項' : '打開'}「${notebook.name}」${notebook.readOnly ? '，只能看' : ''}`,
+        'aria-haspopup': isTrash && !selection.isActive ? 'menu' : null, on: { click: run },
       },
       picture,
       notebook.readOnly && h('span', { class: 'cover-badge', text: '只能看' }),
+      h('span', { class: 'select-mark' }),
     )
-    onLongPress(cover, () => choose(more, menu))
     thumbnails?.show(picture, notebook)
     return h(
       'li',
@@ -786,10 +980,12 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
 
   function renderList() {
     thumbnails?.reset()
+    if (search) {
+      if (search.node.parentNode !== list) list.replaceChildren(search.node)
+      return
+    }
     if (!snapshot) return
-    const now = Date.now()
-    const { folders, notebooks } = search ? searchLibrary(snapshot, search.input.value, search.texts)
-      : { folders: view.section === 'folders' ? snapshot.foldersIn(currentFolderId()) : [], notebooks: shown() }
+    const now = Date.now(), folders = shownFolders(), notebooks = shown()
     const parts = []
     if (view.section === 'trash' && notebooks.length) {
       parts.push(h('p', { class: 'list-note', text: '這裡的筆記會一直保留，直到永久刪除。' }))
@@ -803,9 +999,10 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
   }
 
   function emptyText() {
-    if (search) return search.input.value.trim() ? '找不到符合的筆記。手寫的字不能搜尋。' : ''
     if (view.section === 'trash') return '沒有刪除的筆記。'
     if (view.section === 'all' && view.onlyDue) return '都匯出好了。'
+    if (view.section === 'favorites') return '還沒有最愛。長按筆記，選「加入最愛」。'
+    if (view.section === 'recent') return '還沒有打開過筆記。'
     if (view.section === 'folders' && path().length) return '這個資料夾是空的。'
     return '還沒有筆記。按右下角的筆開始。'
   }
@@ -831,9 +1028,10 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
   // ---- 開始 ----
 
   const onKey = (event) => {
-    if (event.key !== 'Escape' || event.isComposing || !(isOverlayOpen || search) || document.querySelector('dialog[open]')) return
+    if (event.key !== 'Escape' || event.isComposing || !(isOverlayOpen || search || selection.isActive) || document.querySelector('dialog[open]')) return
     event.preventDefault()
     if (isOverlayOpen) showOverlay(false)
+    else if (selection.isActive) endSelection()
     else closeSearch()
   }
   const onVisible = () => {
@@ -858,14 +1056,18 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
   }
 
   host.append(root)
-  render()
+  const { search: savedSearch } = view
+  delete view.search
+  if (savedSearch) openSearch(savedSearch)
+  else render()
   refresh().finally(isListed)
   refreshStatus()
 
   return {
     node: root,
-    /** 正從縮圖打開 id 時，它的位置與圖；不是從縮圖打開時為 null。 */
+    /** 正從縮圖打開 id 時，它的位置與圖；從搜尋的結果打開時 card 是 null，其他為 null。 */
     opening(id) {
+      if (search) return { card: null }
       const card = tapped === id ? cardOf(id) : null
       return card && { card, pictures: thumbnails?.pictures(id) ?? { card: null, page: null } }
     },
@@ -878,7 +1080,9 @@ export function mountLibrary(host, { store, onOpen, onImport, onReread, onExport
     destroy({ keepsNode = false } = {}) {
       if (signal.aborted) return
       // 回來時停在原本的位置。
-      view.scrollTop = scroller.scrollTop
+      if (search) view.search = search.position()
+      else view.scrollTop = scroller.scrollTop
+      search?.state.pause()
       saveView(view)
       leaving.abort()
       unsubscribe()

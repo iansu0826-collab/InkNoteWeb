@@ -14,9 +14,10 @@ export const isMotionReduced = () => matchMedia('(prefers-reduced-motion: reduce
  * 播放一次。onDone 只呼叫一次；系統開啟「減少動態效果」時立刻呼叫，不播放。
  * 只能用在蓋在上面的東西與介面，不可用在書寫的畫布。
  *
+ * easing 省略時與三星版的一般動畫相同。
  * @returns {() => void} 立刻結束。
  */
-export function play(node, keyframes, duration, onDone) {
+export function play(node, keyframes, duration, onDone, easing = EASING) {
   let isOver = false
   let animation = null
   const finish = () => {
@@ -28,7 +29,7 @@ export function play(node, keyframes, duration, onDone) {
   }
   if (isMotionReduced()) finish()
   else {
-    animation = node.animate(keyframes, { duration, easing: EASING, fill: 'both' })
+    animation = node.animate(keyframes, { duration, easing, fill: 'both' })
     animation.onfinish = finish
   }
   return finish

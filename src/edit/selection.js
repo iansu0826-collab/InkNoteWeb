@@ -1,7 +1,7 @@
 // 圈選與變換的計算（SelectionGeometry.kt、StrokeTransform.kt、InkSelection.kt、AngleLabel.kt）。
 // 除了選取框（selectionFrame、angleLabelPosition）使用畫面像素，其餘都是頁面單位。
 // 角度由 x 軸轉向 y 軸，在畫面上是順時針。
-import { A4, PaperLayout, paperRect } from '../core/paper.js';
+import { A4, PaperLayout, paperRect, samePaper } from '../core/paper.js';
 import { mm } from '../core/units.js';
 import { settingsFor } from '../core/pens.js';
 import { decodeInputs, encodeInputs } from '../format/strokeInput.js';
@@ -562,24 +562,30 @@ export function placeOnPages(strokes, similarity, pageIndex, sizes) {
   return { similarity: settled, placements };
 }
 
+/** 這一次貼上的位置與第幾份：停在同一個地方連續貼上時才增加。last 是上一次的，沒有時為 null。 */
+export function nextPaste(last, pageId, { x, y }) {
+  const isSamePlace = last !== null && last.pageId === pageId && last.center.x === x && last.center.y === y;
+  return { pageId, center: { x, y }, step: ((isSamePlace ? last.step : 0) % MAX_PASTE_STEPS) + 1 };
+}
+
 /**
  * 貼上的位置：看得見的紙張中央，在同一個地方連續貼上時每次往右下再錯開一點，整組留在紙內。
  *
  * bounds：剪貼簿筆跡的 strokesBounds。pageId：貼到哪一頁。
  * center：這一頁看得見的部分的中央，頁面座標；null 代表頁面中央。
+ * from：原本的紙張，與 paper 不同而且放不下時縮小；省略時不縮小。
  * last：上一次回傳的 paste，複製或剪下之後要改回 null。zoom：1 是實際尺寸，錯開的距離以螢幕為準。
  * 回傳 { similarity, paste }。
  */
-export function pastePlacement({ bounds, pageId, center = null, last = null, zoom = 1, paper = A4 }) {
-  const at = center ?? centerOf(paperRect(paper));
-  const isSamePlace = last !== null && last.pageId === pageId && last.center.x === at.x && last.center.y === at.y;
-  const step = ((isSamePlace ? last.step : 0) % MAX_PASTE_STEPS) + 1;
-  const apart = (mm(PASTE_STEP_MM) * step) / zoom;
-  const from = centerOf(bounds);
-  const moved = translation(at.x + apart - from.x, at.y + apart - from.y);
+export function pastePlacement({ bounds, pageId, center = null, last = null, zoom = 1, paper = A4, from = paper }) {
+  const at = center ?? centerOf(paperRect(paper)), paste = nextPaste(last, pageId, at);
+  const apart = (mm(PASTE_STEP_MM) * paste.step) / zoom;
+  const middle = centerOf(bounds);
+  const scale = samePaper(from, paper) ? 1 : Math.min(1, paper.width / (bounds.right - bounds.left), paper.height / (bounds.bottom - bounds.top));
+  const moved = movedBy(scalingAbout(middle, scale), { x: at.x + apart - middle.x, y: at.y + apart - middle.y });
   return {
     similarity: movedBy(moved, shiftInto(paperRect(paper), mapBounds(moved, bounds))),
-    paste: { pageId, center: { x: at.x, y: at.y }, step },
+    paste,
   };
 }
 

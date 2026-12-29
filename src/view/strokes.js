@@ -26,6 +26,9 @@ export function withEdit(strokes, removedIds, added) {
   return { strokes: all, changed: [...changed, ...appended], isAppended };
 }
 
+/** 同一筆只有鎖定不同，看起來完全一樣。 */
+export const looksSame = (a, b) => Object.keys({ ...a, ...b }).every((key) => key === 'isLocked' || a[key] === b[key]);
+
 /** 從下筆到提筆的擦除。途中畫面直接換成擦除後的樣子，結束時才整理成一個步驟。 */
 export class EraseSession {
   #pages = new Map(); // pageId → { before: Map<id, Stroke>, after: Map<id, Stroke|null> }

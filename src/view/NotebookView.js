@@ -12,13 +12,13 @@ import {
 import { ImageCache, decodeSource, paintObjects, releasePdfs } from '../engine/images.js';
 import { outlineBounds, paintStrokes } from '../engine/paint.js';
 import { HoldDetector } from '../recognize/hold.js';
-import { FingerGestures, PALM_CONTACT_MM, canErase, flingDistance, flingSpeed } from './gestures.js';
+import { FingerGestures, LONG_PRESS_MILLIS, PALM_CONTACT_MM, canErase, flingDistance, flingSpeed } from './gestures.js';
 import { NO_TILES, ViewState, centerOf, inflate, intersect, pagePixels, reachesPage, union } from './geometry.js';
 import { LiveCanvas } from './live.js';
 import { Overlay } from './overlay.js';
 import { PageLayers, newCanvas } from './pageLayers.js';
 import { PenClock } from './penClock.js';
-import { EraseSession, withEdit } from './strokes.js';
+import { EraseSession, looksSame, withEdit } from './strokes.js';
 import { PixelBudget } from './tiles.js';
 
 /** 頁面以外的區域。 */
@@ -120,6 +120,7 @@ export class PageView {
   #eraserSize = 2;
   #style = DEFAULT_STYLE;
   #isReadOnly = false;
+  #canSelect = false;
   #acceptsMouse = new URLSearchParams(location.search).has('mouse');
 
   /** 筆目前在做什麼：{ kind:'write'|'erase'|'lasso'|'drag'|'none', id, … }。沒有碰到螢幕時為 null。 */
@@ -138,7 +139,7 @@ export class PageView {
   #holdTravel;
   #stats = [];
 
-  #selection = null; // { pageId, ids:Set, objectId, bounds }
+  #selection = null; // { pageId, ids:Set, objectId, bounds, isLocked }
   #images;
   /** 正在打字的 { pageId, corner, objectId }，原本的文字框先隱藏。 */
   #typing = null;
@@ -260,9 +261,11 @@ export class PageView {
   /** 至少要畫過多長才算停頓，螢幕上的毫米。辨識電路符號時用較短的，省略時恢復預設。 */
   setHoldTravel(mm) { this.#holdTravel = mm ?? undefined; }
 
-  setReadOnly(isReadOnly) {
+  /** canSelect：不能修改時，仍可用圈選工具選取要複製的內容。 */
+  setReadOnly(isReadOnly, canSelect = false) {
     if (isReadOnly !== this.#isReadOnly) this.settle();
     this.#isReadOnly = isReadOnly;
+    this.#canSelect = canSelect;
   }
 
   setSelection(selection) {
@@ -523,8 +526,8 @@ export class PageView {
 
   #isPen(e) { return e.pointerType === 'pen' || (this.#acceptsMouse && e.pointerType === 'mouse'); }
 
-  /** 只能看的筆記沒有可以書寫的地方，筆就和手指一樣用來捲動。 */
-  #isFinger(e) { return e.pointerType === 'touch' || (this.#isReadOnly && this.#isPen(e)); }
+  /** 只能看的筆記沒有可以書寫的地方，不是圈選時，筆就和手指一樣用來捲動。 */
+  #isFinger(e) { return e.pointerType === 'touch' || (this.#isReadOnly && !(this.#canSelect && this.#tool === 'lasso') && this.#isPen(e)); }
 
   #onDown(e) {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
@@ -557,7 +560,7 @@ export class PageView {
       return;
     }
     // settle 之後才提筆的，也要解除對手指的限制。
-    if (e.pointerType === 'pen' && !this.#isReadOnly && e.type !== 'lostpointercapture') this.#gestures.onPen(performance.now(), 'away');
+    if (e.pointerType === 'pen' && !this.#isFinger(e) && e.type !== 'lostpointercapture') this.#gestures.onPen(performance.now(), 'away');
     else if (this.#isFinger(e)) this.#gestures.up(e.pointerId, e.timeStamp, isCancelled);
   }
 
@@ -573,8 +576,18 @@ export class PageView {
       this.#gestures.down(drag.id, drag.start.x, drag.start.y, e.timeStamp);
     } else if (!this.#pen && !this.#gestures.fingerCount && !this.#gestures.ignoresFingers(e.timeStamp) && !this.#isPalm(e)
       && this.#tool === 'lasso' && this.#startDrag(e.pointerId, p, true)) return;
+    // 按住來停下捲動的不算長按。
+    const canPress = !this.#motion && !this.#isReadOnly && !this.#part && !this.#typing;
     this.#gestures.down(e.pointerId, p.x, p.y, e.timeStamp);
     if (this.#isPalm(e)) this.#gestures.onPalm();
+    if (!canPress) return;
+    const press = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+    // 忙碌時移動的消息會晚到，等下一格再判斷，才不會把捲動當成長按。
+    this.#later('press', LONG_PRESS_MILLIS, () => requestAnimationFrame((now) => {
+      if (this.#isDestroyed || this.#part || this.#typing || !this.#gestures.isLongPress(now)) return;
+      // 交給外部之後，這根手指不再捲動。
+      if (this.#call('onLongPress', press) === true) this.#gestures.up(press.pointerId, now, true);
+    }));
   }
 
   #onWheel(e) {
@@ -619,7 +632,7 @@ export class PageView {
       return;
     }
     // 用滑鼠檢查時也當成筆。
-    if (canErase('pen', e.buttons, this.#tool.startsWith('eraser'))) {
+    if (!this.#isReadOnly && canErase('pen', e.buttons, this.#tool.startsWith('eraser'))) {
       this.#pen = { kind: 'erase', id };
       this.#view.isLocked = true;
       this.#eraser.start(p, this.#eraserMode, this.#eraserSize);
@@ -952,10 +965,14 @@ export class PageView {
   #updateSelection(pageId) {
     if (this.#selection?.pageId !== pageId) return;
     const object = this.#selectedObject();
+    this.#selection.isLocked = object ? Boolean(object.isLocked) : this.#selectedStrokes().some((s) => s.isLocked);
     if (object) { this.#selection.bounds = objectBounds(object); return; }
     const strokes = this.#selectedStrokes();
     try { this.#selection.bounds = strokes.length ? strokesBounds(strokes) : null; } catch { this.#selection.bounds = null; }
   }
+
+  /** 選取的可以拖動、縮放與旋轉。鎖定的與只能看的都不行。 */
+  get #canDrag() { return !this.#isReadOnly && !this.#selection?.isLocked; }
 
   /** { frame, transform }，沒有選取時為 null。 */
   #frame() {
@@ -968,6 +985,7 @@ export class PageView {
 
   /** 沒有抓住選取框時為 false。 */
   #startDrag(id, start, isFinger) {
+    if (!this.#canDrag) return false;
     const found = this.#frame(), handle = found && handleAt(found.frame, start);
     if (!handle) return false;
     const strokes = this.#selectedStrokes(), object = this.#selectedObject(), { bounds, pageId } = this.#selection;
@@ -1120,7 +1138,9 @@ export class PageView {
     const ids = new Set([...removed, ...added].map((it) => it.id));
     const gone = entry.objects.filter((it) => ids.has(it.id));
     entry.objects = inDrawingOrder([...entry.objects.filter((it) => !ids.has(it.id)), ...added]);
-    for (const it of [...gone, ...added]) entry.layers?.tiles.invalidate(objectBounds(it));
+    const before = new Map(gone.map((it) => [it.id, it]));
+    const relocked = new Set(added.filter((it) => before.has(it.id) && looksSame(before.get(it.id), it)).map((it) => it.id));
+    for (const it of [...gone, ...added]) if (!relocked.has(it.id)) entry.layers?.tiles.invalidate(objectBounds(it));
     this.#updateSelection(entry.id);
   }
 
@@ -1138,6 +1158,15 @@ export class PageView {
   #change(entry, { strokes, changed, isAppended }) {
     if (!changed.length) return;
     entry.setStrokes(strokes);
+    // 只有鎖定不同的沿用原本的外框，也不重畫，選很多筆時才不會閃爍。
+    const latest = new Map(changed.map((s) => [s.id, s])), relocked = new Set();
+    for (const old of changed) {
+      const next = latest.get(old.id);
+      if (next === old || !this.#bounds.has(old) || !looksSame(old, next)) continue;
+      this.#bounds.set(next, this.#bounds.get(old));
+      relocked.add(old.id);
+    }
+    changed = changed.filter((s) => !relocked.has(s.id));
     const tiles = entry.layers?.tiles;
     const unknown = changed.filter((s) => !this.#bounds.has(s));
     if (unknown.length > FEW_STROKES) entry.isPrepared = false;
@@ -1285,7 +1314,7 @@ export class PageView {
     const found = this.#frame();
     const { position, diameterMm } = this.#eraser;
     this.#overlay.update({
-      frame: found?.frame ?? null, similarity: this.#dragOnScreen(found), pixelsPerMm: this.#view.mmToScreen(1),
+      frame: found?.frame ?? null, hasHandles: this.#canDrag, similarity: this.#dragOnScreen(found), pixelsPerMm: this.#view.mmToScreen(1),
       part: this.#partOnScreen(),
       cursor: position && { ...position, radius: this.#view.mmToScreen(diameterMm / 2) },
     });
@@ -1301,7 +1330,7 @@ export class PageView {
 
   /** 旋轉把手與它伸出來的地方，相對於 host 的 CSS 像素。不顯示角度時為 null。 */
   #angleOnScreen(toHost) {
-    const found = this.#showsAngle && this.#frame();
+    const found = this.#showsAngle && this.#canDrag && this.#frame();
     if (!found) return null;
     const drag = this.#dragOnScreen(found), place = (p) => { const { x, y } = drag ? mapPoint(drag, p) : p; return { x: toHost(x, this.#offset.left), y: toHost(y, this.#offset.top) }; };
     return {

@@ -28,11 +28,11 @@ export async function importPdf(host, controller, quiet) {
 }
 
 /** 回傳 { name, bytes, sizes }，取消或失敗時為 null，並已告訴使用者。 */
-async function readPdf(file) {
+export async function readPdf(file, { title = '插入 PDF', failed = '沒有插入 PDF' } = {}) {
   const text = h('p', { role: 'status', text: '正在讀取檔案…' })
   const finished = new AbortController(), cancelled = new AbortController()
   const dialog = openDialog({
-    title: '插入 PDF',
+    title,
     body: h('div', {}, text, h('progress', { class: 'export-progress', 'aria-label': '進度' })),
     actions: [{ label: '取消', value: 'cancel' }],
     dismissible: false,
@@ -54,7 +54,7 @@ async function readPdf(file) {
   } finally {
     finished.abort()
     await dialog
-    if (failure) await openDialog({ title: '沒有插入 PDF', body: h('p', { text: `${failure}筆記沒有受到影響。` }), actions: [{ label: '關閉' }] })
+    if (failure) await openDialog({ title: failed, body: h('p', { text: `${failure}筆記沒有受到影響。` }), actions: [{ label: '關閉' }] })
   }
 }
 
@@ -79,7 +79,7 @@ function askUse({ name, sizes }, current) {
 }
 
 /** 挑一頁，由 0 開始。取消時為 null。 */
-async function askPage({ name, bytes, sizes }) {
+export async function askPage({ name, bytes, sizes }, title = '選擇要放入的頁面') {
   const chosen = new AbortController()
   let page = null
   // 還沒有存進 App，所以用這次專用的編號。
@@ -98,7 +98,7 @@ async function askPage({ name, bytes, sizes }) {
   })
   buttons.forEach((button, i) => { if (sizes[i]) observer.observe(button) })
   await openDialog({
-    title: '選擇要放入的頁面',
+    title,
     body: h('div', { class: 'part-list' }, h('div', { class: 'part-grid pdf-grid' }, ...buttons)),
     actions: [{ label: '取消' }],
     signal: chosen.signal,

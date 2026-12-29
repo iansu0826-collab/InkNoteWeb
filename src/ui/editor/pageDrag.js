@@ -33,6 +33,15 @@ export class PageSelection {
 }
 
 /**
+ * 預覽上要列出的頁面：{ pages, isFiltered }。沒有任何書籤時不篩選。
+ * 已經選取的一定要看得到，才知道操作會影響哪些頁面。
+ */
+export function shownPages(pages, selected, isFilterChosen) {
+  const isFiltered = isFilterChosen && pages.some((page) => page.isBookmarked)
+  return { isFiltered, pages: isFiltered ? pages.filter((page) => page.isBookmarked || selected.has(page.id)) : pages }
+}
+
+/**
  * 把 moved（Set）移到第 position 頁之後（0 代表最前面），彼此的順序不變。
  *
  * 第 position 頁本身也要移動時，改為跟在它前面不移動的那一頁之後。

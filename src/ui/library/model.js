@@ -74,6 +74,20 @@ export class LibrarySnapshot {
     return this.notebooks.filter((notebook) => notebook.deletedAt == null)
   }
 
+  get favorites() {
+    return this.active.filter((notebook) => notebook.isFavorite)
+  }
+
+  /** 最近打開的，最近的在前。還沒有打開過的不在裡面，例如剛匯入的。 */
+  recent(limit = 20) {
+    return this.active.filter((notebook) => notebook.lastOpenedAt > 0).sort((a, b) => b.lastOpenedAt - a.lastOpenedAt).slice(0, limit)
+  }
+
+  /** folders 與子資料夾裡，連同資料夾刪除時會一起刪除的筆記。 */
+  contentsOf(folders) {
+    return this.active.filter(({ folderId }) => this.pathTo(folderId).some((it) => folders.some(({ id }) => id === it.id)))
+  }
+
   get trashed() {
     return this.notebooks.filter((notebook) => notebook.deletedAt != null).sort((a, b) => b.deletedAt - a.deletedAt)
   }
@@ -101,11 +115,11 @@ export class LibrarySnapshot {
     })
   }
 
-  /** 可以移動到的地方。moving 是正在移動的資料夾，它自己與底下的都不能選。 */
-  moveTargets(moving = null) {
+  /** 可以移動到的地方。moving 是正在移動的資料夾，它們自己與底下的都不能選。 */
+  moveTargets(...moving) {
     const below = (parent, depth) =>
       this.foldersIn(parent)
-        .filter(({ id }) => id !== moving)
+        .filter(({ id }) => !moving.includes(id))
         .flatMap(({ id, name }) => [{ folderId: id, name, depth }, ...below(id, depth + 1)])
     return [{ folderId: null, name: '資料夾（最上層）', depth: 0 }, ...below(null, 1)]
   }
@@ -114,32 +128,15 @@ export class LibrarySnapshot {
 /**
  * 目前要列出的筆記。
  *
- * @param {{section: 'all'|'folders'|'trash', folderId: number|null, sort: 'modified'|'name', onlyDue: boolean}} view
+ * @param {{section: 'all'|'favorites'|'recent'|'folders'|'trash', folderId: number|null, sort: 'modified'|'name', onlyDue: boolean}} view
  */
 export function shownNotebooks(snapshot, { section, folderId, sort, onlyDue }, now) {
-  // 最近刪除的依刪除時間排列。
+  // 分別依刪除與打開的時間排列。
   if (section === 'trash') return snapshot.trashed
-  let shown = section === 'all' ? snapshot.active : snapshot.notebooksIn(folderId)
+  if (section === 'recent') return snapshot.recent()
+  let shown = section === 'all' ? snapshot.active : section === 'favorites' ? snapshot.favorites : snapshot.notebooksIn(folderId)
   if (section === 'all' && onlyDue) shown = shown.filter((notebook) => exportState(notebook, now).isDue)
   return shown.sort(sort === 'name' ? byName : (a, b) => b.modifiedAt - a.modifiedAt)
-}
-
-/** 全形與大小寫視為相同。 */
-const searchable = (text) => text.normalize('NFKC').toLowerCase()
-
-/**
- * 名稱或打字的內容含有 query 的筆記與資料夾，不管目前在哪裡，不含最近刪除的。名稱符合的在前面。
- * texts 是筆記編號 → 打字的內容。沒有輸入時是空的。
- */
-export function searchLibrary(snapshot, query, texts = new Map()) {
-  const wanted = searchable(query.trim())
-  if (!wanted) return { folders: [], notebooks: [] }
-  const matches = (text) => searchable(text).includes(wanted)
-  const recent = snapshot.active.sort((a, b) => b.modifiedAt - a.modifiedAt), named = recent.filter((it) => matches(it.name))
-  return {
-    folders: snapshot.folders.filter((it) => matches(it.name)).sort(byName),
-    notebooks: [...named, ...recent.filter((it) => !named.includes(it) && matches(texts.get(it.id) ?? ''))],
-  }
 }
 
 const startOfDay = (millis) => new Date(millis).setHours(0, 0, 0, 0)
@@ -254,6 +251,34 @@ export function reasonOf(error) {
   if (['NotReadableError', 'NotFoundError'].includes(error?.name)) return '讀不到這個檔案。請先在「檔案」App 下載完成，再匯入一次。'
   // 說明是寫給使用者看的，見 store/errors.js。
   return error?.name === 'StoreError' ? `${error.message}。` : '請再試一次。'
+}
+
+/** 只有一項時是它的名稱，否則是數量。放在句子中間用。 */
+export function nameOf(notebooks, folders) {
+  if (notebooks.length + folders.length === 1) return notebooks.length ? `「${notebooks[0].name}」` : `資料夾「${folders[0].name}」`
+  return ` ${[
+    ...(notebooks.length ? [`${notebooks.length} 本筆記`] : []), ...(folders.length ? [`${folders.length} 個資料夾`] : []),
+  ].join('與 ')} `
+}
+
+export const foreverNotice = (notebooks) =>
+  `${notebooks.length} 本筆記、共 ${notebooks.reduce((sum, it) => sum + it.pageCount, 0)} 頁與上面的所有內容都會刪除，無法救回。`
+
+/** 刪除筆記與資料夾的說明，一項一段。withContents 是資料夾裡的筆記一起刪除。 */
+export function deleteNotice(snapshot, { notebooks, folders, withContents, isForever }) {
+  const inside = withContents ? snapshot.contentsOf(folders) : [], removed = [...notebooks, ...inside]
+  return [
+    ...(removed.length ? [isForever ? foreverNotice(removed) : `${removed.length} 本筆記會移到最近刪除，之後可以放回。`] : []),
+    ...(inside.length && !isForever ? ['資料夾刪除後不會保留，之後放回的筆記會在上一層。'] : []),
+    ...(folders.length && !withContents ? ['資料夾裡的筆記與子資料夾不會刪除，會移到上一層。'] : []),
+  ]
+}
+
+/** 永久刪除之前要提醒的話：最新的內容在這台裝置以外有沒有副本。 */
+export function copyNotice(notebooks) {
+  const count = notebooks.filter((it) => it.exportedAt == null || it.exportedRevision !== it.revision).length
+  if (count === 0) return { isMissing: false, text: '匯出過的檔案不受影響。' }
+  return { isMissing: true, text: `${count === notebooks.length ? '' : `其中 ${count} 本`}最新的內容還沒有匯出，刪除後就沒有任何副本。` }
 }
 
 export const pageLabel = (count) => (count > 0 ? `${count} 頁` : '空白')

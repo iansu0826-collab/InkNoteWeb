@@ -23,11 +23,15 @@ const FOLDER = 'M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 
 const ICONS = {
   menu: 'M4 6h16M4 12h16M4 18h16',
   notes: 'M6 3h11a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6zM6 3v18M3.5 8H8M3.5 12H8M3.5 16H8',
+  star: 'M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9L12 16.9l-5.2 2.8 1-5.9L3.5 9.7l5.9-.8z',
+  recent: 'M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 1 1 0-17zM12 7.5v5l3.5 2',
   trash: 'M4 6h16M9 6V4h6v2M6 6l1 14h10l1-14M10 10v6M14 10v6',
   folder: FOLDER,
   collapsed: 'm9.5 6 6 6-6 6',
   expanded: 'm6 9.5 6 6 6-6',
   more: 'M12 5.5v.01M12 12v.01M12 18.5v.01',
+  text: 'M5 7V5h14v2M12 5v14M9.5 19h5',
+  pages: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
   search: 'M10.5 4.5a6 6 0 1 0 .01 0zM15 15l5 5',
   back: 'M15 5l-7 7 7 7',
   pen: 'M4 20l1-5L16 4l4 4L9 19zM14 6l4 4',
@@ -62,45 +66,4 @@ export function icon(name, className = '') {
   path.setAttribute('d', ICONS[name])
   svg.append(path)
   return svg
-}
-
-const HOLD_MILLIS = 500
-const HOLD_TOLERANCE = 10
-
-/** 長按或按右鍵。只是捷徑，同樣的功能一定要另外有看得見的按鈕。 */
-export function onLongPress(node, run) {
-  let timer = 0
-  let start = null
-  let ignoresClick = false
-  const stop = () => clearTimeout(timer)
-  node.addEventListener('pointerdown', (event) => {
-    ignoresClick = false
-    stop()
-    if (event.pointerType === 'mouse' || !event.isPrimary) return
-    start = event
-    timer = setTimeout(() => {
-      ignoresClick = true
-      run()
-    }, HOLD_MILLIS)
-  })
-  node.addEventListener('pointermove', (event) => {
-    if (start && Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) > HOLD_TOLERANCE) stop()
-  })
-  for (const type of ['pointerup', 'pointercancel', 'pointerleave']) node.addEventListener(type, stop)
-  node.addEventListener('contextmenu', (event) => {
-    event.preventDefault()
-    stop()
-    if (!ignoresClick) run()
-  })
-  // 長按後放手不可再打開。
-  node.addEventListener(
-    'click',
-    (event) => {
-      if (!ignoresClick) return
-      ignoresClick = false
-      event.preventDefault()
-      event.stopImmediatePropagation()
-    },
-    true,
-  )
 }

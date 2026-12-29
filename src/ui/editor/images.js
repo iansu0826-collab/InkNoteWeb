@@ -21,8 +21,8 @@ export function pickFile(host, accept, { camera = false } = {}) {
   })
 }
 
-/** 依拍攝方向轉正並縮小到 300 dpi 的 A4 以內，回傳 { mimeType, width, height, bytes }。讀不出來時丟出錯誤。 */
-export async function prepareImage(file) {
+/** 依拍攝方向轉正並縮小到 300 dpi 的 A4 以內，回傳 { mimeType, width, height, bytes }。onWhite 時墊上白底，一定是 JPEG。讀不出來時丟出錯誤。 */
+export async function prepareImage(file, { onWhite = false } = {}) {
   const url = URL.createObjectURL(file)
   const canvas = h('canvas')
   try {
@@ -35,6 +35,10 @@ export async function prepareImage(file) {
     canvas.height = height
     const context = canvas.getContext('2d', { willReadFrequently: true })
     context.imageSmoothingQuality = 'high'
+    if (onWhite) {
+      context.fillStyle = '#fff'
+      context.fillRect(0, 0, width, height)
+    }
     context.drawImage(image, 0, 0, width, height)
     const mimeType = isOpaque(context, width, height) ? 'image/jpeg' : 'image/png'
     const blob = await new Promise((resolve) => canvas.toBlob(resolve, mimeType, QUALITY))

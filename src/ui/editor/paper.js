@@ -15,9 +15,15 @@ export function parseSide(text) {
   return units >= MIN_SIDE && units <= MAX_SIDE ? units : null
 }
 
-/** papers 是選取的頁面目前的紙張。回傳 { paper, fit }，取消時為 undefined。 */
-export async function askPaper(papers) {
-  const isMixed = papers.some((it) => !samePaper(it, papers[0])), current = papers[0]
+const radio = (name, value, label, isOn) => {
+  const input = h('input', { type: 'radio', name, value })
+  input.checked = isOn
+  return h('label', { class: 'choice' }, input, h('span', { text: label }))
+}
+const picked = (node) => node.querySelector('input:checked').value
+
+/** 選擇紙張的欄位，一開始是 current。nodes 放進對話框裡，paper() 是目前的選擇，輸入不正確時對話框的按鈕不能按。 */
+export function paperPicker(current) {
   const preset = PAPER_PRESETS.find((it) => samePaper(it, current) || samePaper({ width: it.height, height: it.width }, current))
   const select = h('select', {}, ...PAPER_PRESETS.map((it) => h('option', { value: it.label, text: `${it.label}　${Math.round(it.width / 10)}×${Math.round(it.height / 10)}` })),
     h('option', { value: '', text: '自訂…' }))
@@ -28,16 +34,8 @@ export async function askPaper(papers) {
   }
   const [width, height] = [side('寬', current.width), side('高', current.height)]
   const custom = h('div', { class: 'paper-sides' }, width.node, height.node)
-  const radio = (name, value, label, isOn) => {
-    const input = h('input', { type: 'radio', name, value })
-    input.checked = isOn
-    return h('label', { class: 'choice' }, input, h('span', { text: label }))
-  }
   const turned = h('div', { class: 'paper-row', role: 'radiogroup', 'aria-label': '方向' },
     radio('paper-turn', 'tall', '直向', current.height >= current.width), radio('paper-turn', 'wide', '橫向', current.width > current.height))
-  const fits = h('div', { role: 'radiogroup', 'aria-label': '內容怎麼放' },
-    ...FITS.map(([value, label, text], i) => radio('paper-fit', value, `${label}：${text}`, i === 0)))
-  const picked = (node) => node.querySelector('input:checked').value
 
   function paper() {
     const found = PAPER_PRESETS.find((it) => it.label === select.value)
@@ -60,15 +58,23 @@ export async function askPaper(papers) {
   })
   custom.addEventListener('input', update)
   update()
+  return { nodes: [h('label', { class: 'field' }, h('span', { text: '紙張' }), select), custom, turned], paper }
+}
+
+/** papers 是選取的頁面目前的紙張。回傳 { paper, fit }，取消時為 undefined。 */
+export async function askPaper(papers) {
+  const isMixed = papers.some((it) => !samePaper(it, papers[0])), current = papers[0], picker = paperPicker(current)
+  const fits = h('div', { role: 'radiogroup', 'aria-label': '內容怎麼放' },
+    ...FITS.map(([value, label, text], i) => radio('paper-fit', value, `${label}：${text}`, i === 0)))
   const answer = await openDialog({
     title: '紙張大小',
     body: h('div', { class: 'paper-dialog' },
       h('p', { text: `目前：${isMixed ? '大小不同' : paperName(current)}` }),
-      h('label', { class: 'field' }, h('span', { text: '紙張' }), select), custom, turned,
+      ...picker.nodes,
       h('h3', { class: 'panel-heading', text: '內容怎麼放' }), fits,
       h('p', { class: 'dialog-note', text: '超出紙張的部分看不到，但不會刪除。可以復原。' })),
     actions: [{ label: '取消' }, { label: '套用', kind: 'primary', value: true }],
   })
-  const chosen = paper()
+  const chosen = picker.paper()
   return answer && isPaper(chosen) ? { paper: chosen, fit: picked(fits) } : undefined
 }

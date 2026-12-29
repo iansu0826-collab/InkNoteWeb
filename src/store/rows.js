@@ -33,6 +33,7 @@ export const strokeRow = (stroke, pageId, id = stroke.id) => ({
   widthMicrometers: number(stroke.widthMicrometers, '粗細'),
   color: number(stroke.color, '顏色'),
   pressurePercent: stroke.pressurePercent == null ? null : number(stroke.pressurePercent, '壓感'),
+  ...(stroke.isLocked && { isLocked: true }),
 });
 
 function checkPdfPage(value) {
@@ -51,6 +52,7 @@ export function objectRow(object, pageId, id = object.id, fileId = object.fileId
     pageId: checkId(pageId), id: checkId(id), kind: String(object.kind), fileId: isText ? null : checkId(fileId), ...(isText && { text: object.text }), ...(isPdf && { pdfPage: checkPdfPage(object.pdfPage) }), order: number(object.order, '前後順序'),
     x: number(object.x, '位置'), y: number(object.y, '位置'), width: number(object.width, '大小'), height: number(object.height, '大小'),
     radians: number(object.radians ?? 0, '角度'), crop, createdAt: number(object.createdAt, '時間'),
+    ...(object.isLocked && { isLocked: true }),
   };
 }
 
@@ -90,6 +92,7 @@ export const pageRow = (page, notebookId, position, id = page.id, fileId = undef
   style: String(page.style ?? 'blank'),
   ...paperField(page.paper),
   ...pdfField(page.pdf, fileId),
+  ...(page.isBookmarked && { isBookmarked: true }),
 });
 
 export const byPosition = (a, b) => a.position - b.position || a.id - b.id;
