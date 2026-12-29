@@ -4,7 +4,7 @@
 
 // 建置時換成 { version, files: { 路徑: sha256 } }。沒有建置時是 null，全部直接連網。
 const MANIFEST = {
- "version": "c6e0ffa6c83b5501",
+ "version": "f1f7d10e37aed2bd",
  "files": {
   "boot.css": "40a5f75982fd7341798dc9771b95d4f2be75846694bd7c2fecf7dc5d671b93f0",
   "boot.js": "50ea8a6a135c2098d75b4cbce96515befeff1167f8c0feb848f0daef0e57d72c",
@@ -13,7 +13,7 @@ const MANIFEST = {
   "icons/icon-512.png": "65bb0555515576407e96bb7b664bbbc665a5d05a43fc9452c1e54f007bfb7233",
   "icons/maskable-192.png": "51a40a14cb43fce8f763fd7dad4b54b1a3d7e4b25fbfc431e61d6243571124d6",
   "icons/maskable-512.png": "ffa3095a2165cc74733e0adc0a4210ed82ddabb287bd8da4f5677ec329e894d3",
-  "index.html": "07c2f5587fcc0972ea8ce8d98d97231da96baf47a1259c88c7f627c42cc4ab40",
+  "index.html": "214c8631163dd43b18190c05b0ab6fe2dffd152210b14bee0a448aed7178d32c",
   "licenses.txt": "82daa85b882bccdf3c91040063079618dba0029c703f9dc5933d810aafcd5830",
   "manifest.webmanifest": "da77c224dfc93c7fc9b2fe64846ff6193a416325eab40e4a1c6d28b591a1b47b",
   "src/app/clipboard.js": "9dc89aa492b703f844ac4cc0948958568eabde03693d4a589e82fa566db8a1cc",
@@ -86,7 +86,7 @@ const MANIFEST = {
   "src/ui/editor/editor.css": "1eebaf057b0545e020704fda3dfa38968c098220a98b8bb8d90702e62d64d348",
   "src/ui/editor/icons.js": "59f601f9d2ecde515a650f4ab7bd26f43bd6923ceaa2b5aa2d02de02c83ee64d",
   "src/ui/editor/images.js": "6d0a3ae8777425e92df97abc024dedf53327eda2f74c191e90b3539cc16a9c7d",
-  "src/ui/editor/logic.js": "7e36acec0eb8ff5afa769d4bb5bf8d7f329524f99eafbb38e846983b3edd9d9f",
+  "src/ui/editor/logic.js": "1486ee8f2ce48b6a0f8934552013013d80ba8a21cea307d99537624007ef5e2d",
   "src/ui/editor/pageDrag.js": "6ae2f3bed90d4c9b3e6d0a9bc40d80967c2ccd6286059f93ad451dfaf54b6449",
   "src/ui/editor/panels.js": "901c2c189244e650fe1e586cb476008ceefbd6bda56de76266c1a263f5227e41",
   "src/ui/editor/paper.js": "d826bbe5f8e6885aacfc85a54e7eaaf2f9818f96c409dde6c4f9b2ee91179e16",
@@ -318,9 +318,9 @@ const MANIFEST = {
   "src/vendor/pdfjs/wasm/openjpeg.wasm": "7ea4b2b04613370ad4e9c1162da750cc88b4b176eac0d0c164b3caff23fc0a46",
   "src/vendor/pdfjs/wasm/qcms_bg.wasm": "663d86126d5f5fcb1c61490f94353e2a8375660b8c5498ab3ebab5a34b08800e",
   "src/vendor/pdfjs/worker.js": "b4c8353ded0d88d2e2009574a29eb4e0c3ff7e942ecdf51ef5f71566a9667f31",
-  "src/view/NotebookView.js": "2df46bdb8a93b46ca2fee446dff1e66f92ab5bd2da42b8810827d646b58e7d20",
+  "src/view/NotebookView.js": "c4eb14ab03dbfec3c73174de7060c8fef7ac131eaf92b527ba85ceeff5e0b917",
   "src/view/geometry.js": "49bab7e030e43008bf5b6af3ea69dd7bdee5fdf74f5dbbb1aa05ea4339d627f8",
-  "src/view/gestures.js": "e16e699a07f2b21eee3e236d7f429c742ae82a397d6b1f357b33da84bbe82547",
+  "src/view/gestures.js": "738c1a1bd0a04fb0774bef4b0aaf20a7825945b967c3393b057f1ce76c931582",
   "src/view/live.js": "c4accdf4b5b5048f955c68542e258ae31ae8f4025a86a9e470af43a2da8448f6",
   "src/view/overlay.js": "0e8d85a8dccf96a089f14fc66b7a131bebf68ac0a8714774046f3d205df9fed2",
   "src/view/pageLayers.js": "a30f8d93ea0fc8e244b79685ad488ec0a04a32529b2e90b203dadfe6520c4b4f",

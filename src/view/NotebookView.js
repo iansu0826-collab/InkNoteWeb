@@ -469,8 +469,18 @@ export class PageView {
     }, { signal, ...options });
 
     this.#gestures = new FingerGestures({
-      moveBy: (dx, dy) => { this.#view.moveBy(dx, dy); this.#schedule(); },
-      zoomBy: (factor, focus) => { this.#view.zoomBy(factor, focus); this.#schedule(); },
+      moveBy: (dx, dy) => {
+        const { x, y } = this.#view.transform;
+        this.#view.moveBy(dx, dy);
+        this.#schedule();
+        return Math.hypot(this.#view.transform.x - x, this.#view.transform.y - y);
+      },
+      zoomBy: (factor, focus) => {
+        const { scale } = this.#view.transform;
+        this.#view.zoomBy(factor, focus);
+        this.#schedule();
+        return this.#view.transform.scale / scale;
+      },
       settle: () => { this.#view.settle(); this.#schedule(); },
       startFling: (velocity) => { this.#motion = { kind: 'fling', velocity, movedX: 0, movedY: 0, startedAt: null }; this.#schedule(); },
       stopFling: () => this.#stopMotion(),
@@ -565,9 +575,9 @@ export class PageView {
     if (this.#isFinger(e)) {
       if (this.#drag?.isFinger && this.#drag.id === e.pointerId) { this.#moveDrag(this.#at(e)); return; }
       const p = this.#at(e);
-      this.#noteContact(e);
-      if (this.#isPalm(e)) this.#gestures.onPalm(e.pointerId);
-      this.#gestures.move(e.pointerId, p.x, p.y, performance.now());
+      const now = performance.now();
+      this.#checkContact(e, now);
+      this.#gestures.move(e.pointerId, p.x, p.y, now, e.timeStamp);
     // Safari 會重送輸入點，提筆之前的不是懸停。
     } else if (e.pointerType === 'pen' && !this.#pen && !e.buttons && e.timeStamp > this.#penUpStamp) this.#gestures.onPen(performance.now(), 'hovering', this.#at(e));
   }
@@ -582,7 +592,7 @@ export class PageView {
     }
     // settle 之後才提筆的，也要解除對手指的限制。
     if (e.pointerType === 'pen' && !this.#isFinger(e) && e.type !== 'lostpointercapture') this.#gestures.onPen(performance.now(), 'away');
-    else if (this.#isFinger(e)) this.#gestures.up(e.pointerId, performance.now(), isCancelled);
+    else if (this.#isFinger(e)) this.#gestures.up(e.pointerId, performance.now(), isCancelled, e.timeStamp);
   }
 
   /** 離開的事件遺失時，那根手指會一直擋住其他手指。touches 是系統說還在螢幕上的，比記得的少時，丟掉最早的。 */
@@ -595,9 +605,13 @@ export class PageView {
     this.#gestures.drop(stale, performance.now());
   }
 
-  #noteContact(e) { this.#gestures.note(Math.max(e.width, e.height) / this.#pixelsPerMm, performance.now() - e.timeStamp); }
-
-  #isPalm(e) { return e.pointerType === 'touch' && Math.max(e.width, e.height) >= PALM_CONTACT_MM * this.#pixelsPerMm; }
+  /** 筆不在附近時，手指再大也能捲動與縮放，只是不算長按。 */
+  #checkContact(e, now) {
+    const size = Math.max(e.width, e.height) / this.#pixelsPerMm;
+    this.#gestures.note(size, now - e.timeStamp);
+    if (e.pointerType !== 'touch' || size < PALM_CONTACT_MM) return;
+    if (this.#gestures.isPenNearby(now)) this.#gestures.onPalm(e.pointerId); else this.#gestures.spoilPress('large');
+  }
 
   #fingerDown(e, p) {
     const now = performance.now();
@@ -613,23 +627,23 @@ export class PageView {
       // 已經在拖動，不理會其他手指；還沒移動時改成兩指縮放。
       if (drag.hasMoved) return;
       this.#drag = null;
-      this.#gestures.down(drag.id, drag.start.x, drag.start.y, now);
-    } else if (!this.#pen && !this.#gestures.fingerCount && this.#gestures.isHandAway(now) && !this.#isPalm(e)
+      this.#gestures.down(drag.id, drag.start.x, drag.start.y, now, e.timeStamp);
+    } else if (!this.#pen && !this.#gestures.fingerCount && this.#gestures.isHandAway(now)
       && this.#tool === 'lasso' && this.#startDrag(e.pointerId, p, true)) { this.#gestures.noteDrag(now); return; }
     // 按住來停下捲動的不算長按。
-    const canPress = !this.#motion && !this.#isReadOnly && !this.#part && !this.#typing;
-    this.#gestures.down(e.pointerId, p.x, p.y, now);
-    this.#noteContact(e);
-    if (this.#isPalm(e)) this.#gestures.onPalm(e.pointerId);
-    if (!canPress) return;
+    const cannotPress = this.#motion ? 'motion' : this.#isReadOnly || this.#part || this.#typing ? 'busy' : null;
+    this.#gestures.down(e.pointerId, p.x, p.y, now, e.timeStamp);
+    this.#checkContact(e, now);
+    if (cannotPress) { this.#gestures.notePress(cannotPress); return; }
     const press = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
     // 忙碌時移動的消息會晚到，等下一格再判斷，才不會把捲動當成長按。
     this.#later('press', LONG_PRESS_MILLIS, () => requestAnimationFrame(() => {
       // 畫面給的時間可能早於計時器，不可拿來比較。
       const now = performance.now();
-      if (this.#isDestroyed || this.#part || this.#typing || !this.#gestures.isLongPress(now)) return;
+      if (this.#isDestroyed || this.#part || this.#typing || !this.#gestures.isLongPress(now)) { this.#gestures.notePress('spoiled'); return; }
       // 交給外部之後，這根手指不再捲動。
       if (this.#call('onLongPress', press) === true) this.#gestures.takePress(press.pointerId, now);
+      else this.#gestures.notePress('refused');
     }));
   }
 

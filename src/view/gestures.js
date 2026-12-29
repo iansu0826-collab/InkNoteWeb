@@ -4,8 +4,11 @@
 const PEN_QUIET_MILLIS = 500;
 /** 懸停的筆會持續回報。超過這段時間沒有消息，就當作離開的事件遺失了。 */
 const HOVER_TIMEOUT_MILLIS = 2000;
-/** 接觸範圍超過這個長度就當作手掌。 */
-export const PALM_CONTACT_MM = 15;
+/**
+ * 筆在附近時，接觸範圍超過這個長度就當作手掌；平常只是不算長按。
+ * iPad 回報的大小每格約 4 毫米，一般手指就到 24.1（2026-12-29），所以不可沿用三星版的 15。
+ */
+export const PALM_CONTACT_MM = 30;
 /** 筆在附近或手還靠著時，手指要滑多遠才開始移動。 */
 export const CAREFUL_TRAVEL_MM = 4;
 /** 離手掌這麼近的接觸也是同一隻手。 */
@@ -53,7 +56,11 @@ const FRICTION = Math.log(0.998);
 export class VelocityTracker {
   #samples = [];
 
+  /** 同一個時間只留最後的位置；時間倒退時重新開始。 */
   add(time, x, y) {
+    const last = this.#samples.at(-1);
+    if (last && time < last.time) this.#samples = [];
+    else if (last?.time === time) this.#samples.pop();
     this.#samples.push({ time, x, y });
     while (this.#samples[0].time < time - VELOCITY_WINDOW_MILLIS) this.#samples.shift();
   }
@@ -74,10 +81,11 @@ export const flingSpeed = (velocity, elapsed) => velocity * Math.exp(FRICTION * 
 const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 
 /**
- * 單指捲動、兩指無段縮放。時間一律是收到事件時的 performance.now()，不可用事件自己的時間。
+ * 單指捲動、兩指無段縮放。time 是收到事件時的 performance.now()，用來判斷筆與手掌；
+ * stamp 是事件自己的時間，只用來計算速度，卡頓時兩個事件擠在一起才不會失真。兩者不可相減。
  *
  * 下筆時已經在螢幕上的，直到全部離開之前都忽略，否則提筆後靠著的手掌會突然開始捲動。像手掌的接觸與它附近的也忽略，其他手指照常。
- * target 提供 moveBy(dx, dy)、zoomBy(factor, focus)、settle()、startFling(velocity)、stopFling()；pixelsPerMm() 是 1 毫米幾個像素。
+ * target 提供 moveBy(dx, dy)（回傳實際移動幾個像素）、zoomBy(factor, focus)（回傳實際的倍率）、settle()、startFling(velocity)、stopFling()；pixelsPerMm() 是 1 毫米幾個像素。
  */
 export class FingerGestures {
   #target; #touchSlop; #maxVelocity; #pixelsPerMm;
@@ -99,7 +107,6 @@ export class FingerGestures {
   #isVerticalOnly = false;
   #center = { x: 0, y: 0 };
   #spread = 0;
-  #travelled = { x: 0, y: 0 };
   #tracker = new VelocityTracker();
   /** 可能成為長按的那一指從什麼時候開始，不可能時為 null。 */
   #pressedAt = null;
@@ -115,6 +122,8 @@ export class FingerGestures {
 
   /** 沒有靠著的手，筆也不在附近，而且不是剛寫完。 */
   isHandAway(time) { return !this.#hands.size && !this.#recentHands(time).length && !this.#guard.isNearby(time); }
+
+  isPenNearby(time) { return this.#guard.isNearby(time); }
 
   /** position 是筆的位置，用來分辨手指是不是跟著筆移動。 */
   onPen(time, pen, position = null) {
@@ -133,6 +142,9 @@ export class FingerGestures {
     this.#pressedAt = null;
     if (this.#fingers.size) this.#restart(); else this.#stopMoving();
   }
+
+  /** 這一次不算長按。why 給診斷用。 */
+  spoilPress(why) { this.#pressedAt = null; this.notePress(why); }
 
   /** 畫布大小改變後座標會錯亂，要等手指全部離開。 */
   onResize() { this.#ignoreUntilAllUp('resize'); }
@@ -169,7 +181,7 @@ export class FingerGestures {
     if (this.#fingers.size === 1) this.#press(time);
   }
 
-  down(id, x, y, time) {
+  down(id, x, y, time, stamp = time) {
     if (!this.fingerCount) { this.#target.stopFling(); this.#openLog(time); }
     if (this.#guard.isTouching) this.#blockedBy ??= 'pen';
     const contact = { x, y, start: { x, y }, penAt: this.#penAt };
@@ -180,13 +192,16 @@ export class FingerGestures {
       this.#hands.set(id, { ...contact, why, isLate: true });
     } else {
       this.#fingers.set(id, contact);
-      this.#restart();
+      this.#restart(stamp);
       if (this.#fingers.size === 1) this.#press(time);
     }
     this.#log.at(-1).fingers = Math.max(this.#log.at(-1).fingers, this.fingerCount);
   }
 
-  #press(time) { if (this.isHandAway(time) && this.#guard.quietFor(time) >= LONG_PRESS_QUIET_MILLIS) this.#pressedAt = time; }
+  #press(time) {
+    if (this.isHandAway(time) && this.#guard.quietFor(time) >= LONG_PRESS_QUIET_MILLIS) this.#pressedAt = time;
+    else this.notePress('pen');
+  }
 
   /** 是否已經長按：單指、幾乎沒有移動，途中沒有筆與手掌。 */
   isLongPress(time) {
@@ -199,7 +214,7 @@ export class FingerGestures {
     this.up(id, time, true);
   }
 
-  move(id, x, y, time) {
+  move(id, x, y, time, stamp = time) {
     const contact = this.#fingers.get(id) ?? this.#hands.get(id);
     if (!contact) return;
     contact.x = x; contact.y = y;
@@ -208,33 +223,38 @@ export class FingerGestures {
     if (!this.#fingers.has(id)) return;
     const old = this.#center, oldSpread = this.#spread;
     const [center, spread] = this.#measured();
-    let dx = center.x - old.x;
-    const dy = center.y - old.y;
+    const dx = center.x - old.x, dy = center.y - old.y;
+    this.#tracker.add(stamp, center.x, center.y);
     if (!this.#isMoving) {
       if (Math.hypot(dx, dy) <= this.#touchSlop && Math.abs(spread - oldSpread) <= this.#touchSlop) return;
       this.#pressedAt = null;
       if (!this.#isDeliberate(time)) { this.#explain('careful'); return; }
+      const slack = this.#needsCare(time) ? CAREFUL_TRAVEL_MM * this.#pixelsPerMm() : this.#touchSlop;
       this.#isMoving = true;
       this.#isVerticalOnly = this.#fingers.size === 1 && isMostlyVertical(dx, dy);
       this.#measure();
       log.reason = null;
       if (log.result === 'none') log.result = 'scroll';
+      // 只扣掉門檻。快速短滑只有兩三個事件，整段丟掉的話頁面幾乎不動。
+      const share = Math.max(0, 1 - slack / Math.hypot(dx, dy)) || 0, widened = spread - oldSpread;
+      this.#follow(dx * share, dy * share, spread - Math.sign(widened) * Math.max(0, Math.abs(widened) - slack));
       return;
     }
     this.#measure();
-    if (this.#isVerticalOnly) dx = 0;
-    this.#target.moveBy(dx, dy);
-    if (this.#fingers.size > 1 && oldSpread > 0 && spread > 0) {
-      this.#hasZoomed = true;
-      log.result = 'zoom';
-      this.#target.zoomBy(spread / oldSpread, center);
-    }
-    this.#travelled = { x: this.#travelled.x + dx, y: this.#travelled.y + dy };
-    this.#tracker.add(time, this.#travelled.x, this.#travelled.y);
+    this.#follow(dx, dy, oldSpread);
+  }
+
+  #follow(dx, dy, oldSpread) {
+    const log = this.#log.at(-1);
+    log.moved += (this.#target.moveBy(this.#isVerticalOnly ? 0 : dx, dy) ?? 0) / this.#pixelsPerMm();
+    if (this.#fingers.size < 2 || !(oldSpread > 0) || !(this.#spread > 0)) return;
+    this.#hasZoomed = true;
+    log.result = 'zoom';
+    log.zoom *= this.#target.zoomBy(this.#spread / oldSpread, this.#center) ?? 1;
   }
 
   /** isCancelled 是被系統取消，這時沒有慣性。 */
-  up(id, time, isCancelled = false) {
+  up(id, time, isCancelled = false, stamp = time) {
     const hand = this.#hands.get(id);
     if (hand) {
       this.#hands.delete(id);
@@ -242,12 +262,14 @@ export class FingerGestures {
     } else if (!this.#fingers.delete(id)) return;
     this.#pressedAt = null;
     if (isCancelled) this.#explain('cancel');
-    if (this.#fingers.size) { if (!hand) this.#restart(); return; }
+    if (this.#fingers.size) { if (!hand) this.#restart(stamp); return; }
     if (this.#isMoving) {
       const limit = (v) => Math.min(this.#maxVelocity, Math.max(-this.#maxVelocity, v));
-      const { x, y } = this.#tracker.velocityAt(time);
-      if (!this.#hasZoomed && !isCancelled && (x || y)) this.#target.startFling({ x: limit(x), y: limit(y) });
-      else this.#target.settle();
+      const velocity = this.#tracker.velocityAt(stamp), x = this.#isVerticalOnly ? 0 : velocity.x, { y } = velocity;
+      if (!this.#hasZoomed && !isCancelled && (x || y)) {
+        this.#log.at(-1).isFlung = true;
+        this.#target.startFling({ x: limit(x), y: limit(y) });
+      } else this.#target.settle();
       this.#isMoving = false;
     }
     if (this.#hands.size) this.#stopMoving(); else this.#finish(time);
@@ -262,9 +284,11 @@ export class FingerGestures {
     return [...this.#hands.values(), ...this.#recentHands(time)].some((hand) => distance(hand, contact) < radius);
   }
 
+  #needsCare(time) { return this.#hands.size > 0 || this.#guard.isNearby(time); }
+
   /** 筆在附近或手還靠著時，要確定是手指在滑，不是寫字的手跟著筆移動。 */
   #isDeliberate(time) {
-    if (!this.#hands.size && !this.#guard.isNearby(time)) return true;
+    if (!this.#needsCare(time)) return true;
     return [...this.#fingers.values()].every((finger) => {
       const travel = distance(finger, finger.start);
       const penTravel = finger.penAt && this.#penAt ? distance(this.#penAt, finger.penAt) : 0;
@@ -298,11 +322,12 @@ export class FingerGestures {
     this.#closeLog(time);
   }
 
-  /** 手指增加或減少，從現在的位置重新計算。 */
-  #restart() {
+  /** 手指增加或減少，從現在的位置重新計算。知道時間時，現在的位置就是第一個樣本，短滑才有慣性。 */
+  #restart(stamp = null) {
     if (this.#fingers.size > 1) this.#isVerticalOnly = false;
     this.#measure();
     this.#tracker = new VelocityTracker();
+    if (stamp !== null) this.#tracker.add(stamp, this.#center.x, this.#center.y);
   }
 
   #measure() { [this.#center, this.#spread] = this.#measured(); }
@@ -319,7 +344,7 @@ export class FingerGestures {
   #openLog(time, result = 'none') {
     const quiet = this.#guard.quietFor(time);
     this.#log = [...this.#log, {
-      startedAt: time, endedAt: null, fingers: this.fingerCount, size: 0, travel: 0, result, reason: null, clockLag: 0, penQuiet: Number.isFinite(quiet) ? Math.round(quiet) : null,
+      startedAt: time, endedAt: null, fingers: this.fingerCount, size: 0, travel: 0, moved: 0, zoom: 1, isFlung: false, result, reason: null, press: null, clockLag: 0, penQuiet: Number.isFinite(quiet) ? Math.round(quiet) : null,
     }].slice(-MAX_LOG);
   }
 
@@ -330,6 +355,12 @@ export class FingerGestures {
     const log = this.#log.at(-1);
     if (!log || log.endedAt !== null || (why === 'cancel' && log.result !== 'none')) return;
     if (replaces || !log.reason || log.reason === 'careful') log.reason = why;
+  }
+
+  /** 按著卻沒有打開長按選單的原因，以最早的為準。 */
+  notePress(why) {
+    const log = this.#log.at(-1);
+    if (log && log.endedAt === null) log.press ??= why;
   }
 
   /** 接觸有多大（毫米），以及事件的時間比收到時早多少。 */
@@ -343,11 +374,11 @@ export class FingerGestures {
   /** 手指抓住了選取框，不經過這裡。 */
   noteDrag(time) { this.#openLog(time, 'drag'); this.#log.at(-1).fingers = 1; this.#closeLog(time); }
 
-  /** 由舊到新，沒有座標。travel 與 size 是毫米，ago 是幾秒前結束。 */
+  /** 由舊到新，沒有座標。travel（手指）、moved（頁面，不含慣性）與 size 是毫米，ago 是幾秒前結束。 */
   stats(time) {
     const round = (value) => Math.round(value * 10) / 10;
-    return this.#log.map(({ startedAt, endedAt, size, travel, ...rest }) => ({
-      ...rest, size: round(size), travel: round(travel), millis: Math.round((endedAt ?? time) - startedAt), ago: Math.round((time - (endedAt ?? time)) / 1000), isDone: endedAt !== null,
+    return this.#log.map(({ startedAt, endedAt, size, travel, moved, zoom, ...rest }) => ({
+      ...rest, size: round(size), travel: round(travel), moved: round(moved), zoom: Math.round(zoom * 100) / 100, millis: Math.round((endedAt ?? time) - startedAt), ago: Math.round((time - (endedAt ?? time)) / 1000), isDone: endedAt !== null,
     }));
   }
 }
